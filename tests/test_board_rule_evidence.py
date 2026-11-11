@@ -78,6 +78,34 @@ def test_evidence_route_preserves_scope_and_original(tmp_path, index):
             PATH, json={"game_id": GAME_ID, "query": "拆除牌", "ruleset_ids": ["rev-c"]}
         )
         assert unknown.status_code == 422
+        for query in (
+            "2022 英文版，拆除牌？",
+            "2022 年的英文版，拆除牌？",
+            "2025 年繁體版，拆除牌？",
+            "2025 英文版和 2022 英文版的拆除牌？",
+            "LONS-202201-10 拆除牌？",
+        ):
+            response = client.post(PATH, json={"game_id": GAME_ID, "query": query})
+            assert response.status_code == 422
+            assert response.json() == {"detail": "ruleset_unavailable"}
+
+
+def test_keyword_ranking_prefers_phrases_and_rejects_numbers_alone(tmp_path, index):
+    index["chunks"][0]["content"] = "Five-player setup returns one leftover Defuse."
+    index["chunks"][0]["search_terms"] = ["5人局", "额外拆除牌", "拆除牌"]
+    index["chunks"][1]["content"] = "There are 5 unrelated cards."
+    index["chunks"][1]["search_terms"] = []
+    (tmp_path / f"{GAME_ID}.json").write_text(json.dumps(index), encoding="utf-8")
+    with _client(str(tmp_path)) as client:
+        for count in ("5 人", "５人", "五人"):
+            response = client.post(
+                PATH,
+                json={"game_id": GAME_ID, "query": f"2025年英文版，{count}局有几张额外拆除牌？"},
+            )
+            assert response.status_code == 200
+            assert [match["id"] for match in response.json()["matches"]] == ["synthetic-a"]
+        numeric = client.post(PATH, json={"game_id": GAME_ID, "query": "5"})
+        assert numeric.json()["matches"] == []
 
 
 def test_evidence_route_disallows_other_games_and_reports_missing_index():

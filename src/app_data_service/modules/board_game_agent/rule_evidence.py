@@ -22,6 +22,30 @@ PATH = "/v1/apps/board_game_agent/rules/evidence/search"
 _MAX_INDEX_BYTES = 4 * 1024 * 1024
 _LOG = logging.getLogger(__name__)
 _NO_STORE = {"Cache-Control": "no-store"}
+_LANGUAGES = {
+    "英文": "en",
+    "英语": "en",
+    "英語": "en",
+    "english": "en",
+    "简体": "zh-hans",
+    "簡體": "zh-hans",
+    "simplified chinese": "zh-hans",
+    "繁体": "zh-hant",
+    "繁體": "zh-hant",
+    "traditional chinese": "zh-hant",
+    "中文": "zh",
+    "chinese": "zh",
+}
+_EDITION = re.compile(
+    r"(?<![a-z0-9])(?:(?P<year>(?:19|20)\d{2})\s*(?:年\s*)?(?:的\s*)?"
+    r"(?:(?P<language>"
+    + "|".join(_LANGUAGES)
+    + r")\s*(?:版|edition\b)?|版|edition\b)|(?P<code>lons-[a-z0-9]+(?:-[a-z0-9]+)*))"
+    r"(?![a-z0-9])"
+)
+_PLAYER_COUNT = re.compile(r"([2-9二两兩三四五六七八九])\s*人")
+_CHINESE_DIGITS = str.maketrans("二两兩三四五六七八九", "2223456789")
+_EN_STOP = frozenset("a an the is are was were of in at to on can do does how what".split())
 Identifier = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$")]
 Digest = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
 
@@ -110,14 +134,29 @@ class EvidenceResult(Contract):
 
 
 def _normalize(value: str) -> str:
-    return unicodedata.normalize("NFKC", value).casefold()
+    text = unicodedata.normalize("NFKC", value).casefold()
+    return _PLAYER_COUNT.sub(lambda match: match[1].translate(_CHINESE_DIGITS) + "人", text)
 
 
 def _terms(value: str) -> frozenset[str]:
-    terms = set(re.findall(r"[a-z0-9]+", value))
+    terms = set(re.findall(r"[a-z][a-z0-9]*", value)) - _EN_STOP
     for segment in re.findall(r"[\u3400-\u9fff]+", value):
         terms.update(segment[i : i + 2] for i in range(len(segment) - 1))
     return frozenset(terms)
+
+
+def _phrase(value: str) -> re.Pattern:
+    return re.compile(r"(?<![a-z0-9])" + re.escape(_normalize(value)) + r"(?![a-z0-9])")
+
+
+def _edition_key(match: re.Match) -> tuple[str, str]:
+    return match["code"] or match["year"], _LANGUAGES.get(match["language"], "")
+
+
+def _language_matches(requested: str, indexed: str) -> bool:
+    return (
+        not requested or requested == indexed or (requested == "zh" and indexed.startswith("zh-"))
+    )
 
 
 class RuleEvidenceSearch:
@@ -127,15 +166,24 @@ class RuleEvidenceSearch:
             revision.id: RuleRevision(id=revision.id, label=revision.label)
             for revision in index.revisions
         }
-        self.aliases = {
-            revision.id: [
-                re.compile(r"(?<![a-z0-9])" + re.escape(_normalize(alias)) + r"(?![a-z0-9])")
-                for alias in revision.aliases
+        self.aliases = {}
+        self.editions = {}
+        for revision in index.revisions:
+            labels = {revision.id, revision.label, *revision.aliases}
+            self.aliases[revision.id] = [
+                _phrase(label) for label in sorted(labels) if not label.isdecimal()
             ]
-            for revision in index.revisions
-        }
+            self.editions[revision.id] = {
+                _edition_key(match)
+                for label in labels
+                for match in _EDITION.finditer(_normalize(label))
+            }
         self.entries = [
-            (chunk, _terms(_normalize(chunk.content + " " + " ".join(chunk.search_terms))))
+            (
+                chunk,
+                _terms(_normalize(chunk.content + " " + " ".join(chunk.search_terms))),
+                [_phrase(term) for term in chunk.search_terms if _terms(_normalize(term))],
+            )
             for chunk in index.chunks
         ]
 
@@ -144,22 +192,39 @@ class RuleEvidenceSearch:
         requested = set(body.ruleset_ids)
         if requested - self.revisions.keys():
             raise HTTPException(422, "ruleset_unavailable", headers=_NO_STORE)
-        if not requested:
-            requested = {
+        mentioned = set()
+        for marker in _EDITION.finditer(normalized):
+            version, language = _edition_key(marker)
+            revisions = {
                 key
-                for key, patterns in self.aliases.items()
-                if any(p.search(normalized) for p in patterns)
+                for key, scopes in self.editions.items()
+                if any(v == version and _language_matches(language, lang) for v, lang in scopes)
             }
+            if not revisions or (requested and not revisions & requested):
+                raise HTTPException(422, "ruleset_unavailable", headers=_NO_STORE)
+            mentioned.update(revisions)
+        normalized = _EDITION.sub(" ", normalized)
+        mentioned.update(
+            key
+            for key, patterns in self.aliases.items()
+            if any(pattern.search(normalized) for pattern in patterns)
+        )
+        if mentioned:
+            requested = requested & mentioned if requested else mentioned
+            if not requested:
+                raise HTTPException(422, "ruleset_unavailable", headers=_NO_STORE)
         for key in requested:
             for pattern in self.aliases[key]:
                 normalized = pattern.sub(" ", normalized)
         terms = _terms(normalized)
         ranked = []
-        for chunk, chunk_terms in self.entries:
+        for chunk, chunk_terms, phrases in self.entries:
             applicable = set(chunk.ruleset_ids)
             if requested:
                 applicable &= requested
-            score = len(terms & chunk_terms)
+            score = len(terms & chunk_terms) + 4 * sum(
+                bool(phrase.search(normalized)) for phrase in phrases
+            )
             if applicable and score:
                 ranked.append((-score, chunk.id, chunk, applicable))
         ranked.sort(key=lambda item: (item[0], item[1]))
