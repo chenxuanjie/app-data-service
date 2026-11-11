@@ -18,6 +18,7 @@ from app_data_service.store import user_transaction
 from . import business
 from .catalog_routes import install as install_catalog
 from .loomex import install as install_loomex
+from .rule_evidence import install as install_rule_evidence
 
 PREFIX = "/v1/apps/board_game_agent"
 
@@ -26,6 +27,7 @@ def build_router(runtime):
     router = application_router("board_game_agent")
     install_loomex(router)
     install_catalog(router, runtime)
+    install_rule_evidence(router, runtime)
 
     @router.post(PREFIX + "/community/sync-credentials")
     def public_sync_credentials():
