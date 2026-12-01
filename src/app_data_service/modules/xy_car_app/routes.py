@@ -12,6 +12,8 @@ from sqlalchemy.dialects.postgresql import JSONB, insert
 from app_data_service.dependencies import Actor, application_router
 from app_data_service.store import user_transaction
 
+from .assistant import install as install_assistant
+
 PREFIX = "/v1/apps/xy_car_app/station"
 PAGE_SIZE = 50
 Name = Annotated[
@@ -129,6 +131,7 @@ def private_json(payload):
 
 def build_router(runtime):
     router = application_router("xy_car_app")
+    install_assistant(router)
 
     @router.get(PREFIX + "/device")
     def read_device(actor: Actor):
