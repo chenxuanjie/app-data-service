@@ -3,16 +3,25 @@ name: Build and publish API image
 on:
   push:
     branches: [main, develop, 'feature/**', 'release/**', 'hotfix/**']
-    tags: ['v*']
+    tags: ['api-nas-v*']
   pull_request:
     branches: [main, develop]
   workflow_dispatch:
+    inputs:
+      delivery_mode:
+        description: Check a build or publish the NAS image
+        type: choice
+        options: [build, publish-nas]
+        default: build
+      expected_commit:
+        description: Exact Git SHA supplied by the publisher
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: api-image-${{ github.ref }}-${{ github.event_name }}
+  group: api-image-${{ (inputs.delivery_mode == 'publish-nas' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/api-nas-v'))) && 'nas' || github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -26,9 +35,17 @@ jobs:
       - name: Checkout committed sources
         uses: actions/checkout@v6
 
-      - name: Determine image names and tags
+      - name: Check source and select the image tag
         id: image
-        run: python3 tools/ghcr_metadata.py
+        env:
+          DELIVERY_MODE: ${{ inputs.delivery_mode }}
+          EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+        run: |
+          set -euo pipefail
+          revision=$(git rev-parse HEAD)
+          test "$revision" = "$GITHUB_SHA"
+          if [[ -n "$EXPECTED_COMMIT" ]]; then test "$revision" = "$EXPECTED_COMMIT"; fi
+          python3 tools/ghcr_metadata.py
 
       - name: Prepare locked Linux Python wheels
         run: |
@@ -51,23 +68,23 @@ jobs:
         uses: docker/setup-buildx-action@v4
 
       - name: Log in to GHCR
-        if: github.event_name != 'pull_request'
+        if: steps.image.outputs.publish == 'true'
         uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and publish
+      - name: Build image
         id: build
         uses: docker/build-push-action@v7
         with:
           context: .
           file: Dockerfile
           platforms: linux/amd64
-          outputs: type=image,push=${{ github.event_name != 'pull_request' }},rewrite-timestamp=true
+          outputs: type=image,push=${{ steps.image.outputs.publish == 'true' }},rewrite-timestamp=true
           build-args: SOURCE_DATE_EPOCH=0
-          tags: ${{ steps.image.outputs.tags }}
+          tags: ${{ steps.image.outputs.tag }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
@@ -76,10 +93,13 @@ jobs:
           cache-to: type=gha,mode=max,scope=api-linux-amd64
 
       - name: Report published image
-        if: github.event_name != 'pull_request'
+        if: steps.image.outputs.publish == 'true'
         env:
           IMAGE: ${{ steps.image.outputs.image }}
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
+          set -euo pipefail
+          channel_digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$IMAGE:nas")
+          test "$channel_digest" = "$DIGEST"
           printf 'Published image: %s@%s\n' "$IMAGE" "$DIGEST"
           printf 'Source commit: %s\n' "$GITHUB_SHA"

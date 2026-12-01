@@ -15,6 +15,8 @@
 
 ## 正式 Docker 交付
 
+- GHCR 只发布 `ghcr.io/chenxuanjie/app-data-service:nas`。发布使用 `publish-nas` 或 `api-nas-v<版本>`，用镜像摘要与 Git 提交追溯，详见 [GHCR 交付约定](docs/ghcr.md)。
+
 - 按 [提交后构建与交付](C:/Users/win10/.codex/skills/flutter-release-publisher/references/committed-delivery.md) 执行 source gate：先确定版本并提交业务代码、迁移、同步规则、公开配置模板与构建脚本，再从干净工作区构建并验证。
 - 推送前检查原提交、源码状态及分包/配套 Compose 的摘要。源码、版本或规则变化后必须提交并重建；不得将现有 dirty 测试镜像补提交或改标签后当作正式包。
 - 本地实验允许 dirty，必须标明未提交和测试用途；现有 0.2.0 dirty 包不满足正式交付门禁。秘密、实际私有 Compose、数据库数据和构建产物不入 Git。
