@@ -11,7 +11,7 @@ import jwt
 import sqlalchemy as sa
 from cryptography.fernet import Fernet, InvalidToken
 
-from app_data_service.models import AppSession, Dataset
+from app_data_service.models import AppSession, Dataset, User
 
 from .auth import API_AUDIENCE, TokenAuthority
 from .dsm import DsmFailure, DsmProvider, VerifiedDsm
@@ -47,7 +47,17 @@ class SessionManager:
 
     def create(self, verified: VerifiedDsm, app_id: str) -> dict:
         self.applications.get(app_id)
-        actor, session_id = verified.user_id, uuid4()
+        with user_transaction(self.engine, verified.user_id, app_id=app_id) as c:
+            return self._issue(
+                c,
+                verified.user_id,
+                verified.display_name,
+                app_id,
+                self.cipher.encrypt(json.dumps(verified.context).encode()).decode(),
+            )
+
+    def _issue(self, c, actor, name, app_id, context, *, parent=None, kind=None):
+        session_id = uuid4()
         refresh = self.authority.issue(
             actor,
             REFRESH_AUDIENCE,
@@ -55,38 +65,70 @@ class SessionManager:
             seconds=REFRESH_LIFETIME,
             extra={"session_id": str(session_id), "nonce": str(uuid4())},
         )
-        with user_transaction(self.engine, actor, app_id=app_id) as c:
-            self.applications.ensure_enabled(c, app_id)
-            dataset_id = c.scalar(
-                sa.text("SELECT core.ensure_app_account(:name)"),
-                {"name": verified.display_name},
+        self.applications.ensure_enabled(c, app_id)
+        dataset_id = c.scalar(sa.text("SELECT core.ensure_app_account(:name)"), {"name": name})
+        dataset_kind = c.scalar(sa.select(Dataset.kind).where(Dataset.id == dataset_id))
+        expires = datetime.now(UTC) + timedelta(seconds=REFRESH_LIFETIME)
+        c.execute(
+            sa.insert(AppSession).values(
+                id=session_id,
+                user_id=actor,
+                app_id=app_id,
+                refresh_hash=hashlib.sha256(refresh.encode()).hexdigest(),
+                dsm_context=context,
+                expires_at=min(expires, parent["expires_at"]) if parent else expires,
+                parent_session_id=parent["id"] if parent else None,
+                device_kind=kind,
             )
-            dataset_kind = c.scalar(sa.select(Dataset.kind).where(Dataset.id == dataset_id))
-            c.execute(
-                sa.insert(AppSession).values(
-                    id=session_id,
-                    user_id=actor,
-                    app_id=app_id,
-                    refresh_hash=hashlib.sha256(refresh.encode()).hexdigest(),
-                    dsm_context=self.cipher.encrypt(json.dumps(verified.context).encode()).decode(),
-                    expires_at=datetime.now(UTC) + timedelta(seconds=REFRESH_LIFETIME),
-                )
-            )
+        )
         return {
             "access_token": self.access(actor, session_id, app_id),
             "app_id": app_id,
             "refresh_token": refresh,
             "user_id": actor,
-            "display_name": verified.display_name,
+            "display_name": name,
             "dataset_id": dataset_id,
             "dataset_kind": dataset_kind,
         }
+
+    def issue_tv(self, c, actor, source, kind):
+        app_id = "board_game_agent"
+        parent = (
+            c.execute(
+                sa.select(AppSession)
+                .where(
+                    AppSession.id == source,
+                    AppSession.user_id == actor,
+                    AppSession.app_id == app_id,
+                    AppSession.parent_session_id.is_(None),
+                    AppSession.revoked_at.is_(None),
+                    AppSession.expires_at > sa.func.now(),
+                )
+                .with_for_update(read=True)
+            )
+            .mappings()
+            .one_or_none()
+        )
+        if parent is None:
+            raise jwt.InvalidTokenError("Approving session unavailable")
+        name = c.scalar(sa.select(User.display_name).where(User.id == actor))
+        return self._issue(c, actor, name, app_id, "", parent=parent, kind=kind)
 
     def session(self, actor: str, session_id, app_id: str, *, refresh: str | None = None) -> dict:
         try:
             identifier = UUID(str(session_id))
         except ValueError as error:
             raise jwt.InvalidTokenError("Invalid session") from error
+        parent = AppSession.__table__.alias("parent_session")
+        available_parent = sa.exists(
+            sa.select(parent.c.id).where(
+                parent.c.id == AppSession.parent_session_id,
+                parent.c.user_id == actor,
+                parent.c.app_id == app_id,
+                parent.c.revoked_at.is_(None),
+                parent.c.expires_at > sa.func.now(),
+            )
+        )
         with user_transaction(self.engine, actor, app_id=app_id) as c:
             self.applications.ensure_enabled(c, app_id)
             row = (
@@ -97,6 +139,7 @@ class SessionManager:
                         AppSession.app_id == app_id,
                         AppSession.revoked_at.is_(None),
                         AppSession.expires_at > datetime.now(UTC),
+                        sa.or_(AppSession.parent_session_id.is_(None), available_parent),
                     )
                 )
                 .mappings()
@@ -120,6 +163,8 @@ class SessionManager:
     def upstream_context(self, token: str, app_id: str) -> dict:
         claims = self.authority.claims(token, app_id=app_id)
         row = self.session(claims["sub"], claims.get("session_id"), app_id)
+        if row["parent_session_id"]:
+            raise jwt.InvalidTokenError("TV session has no upstream access")
         try:
             return json.loads(self.cipher.decrypt(row["dsm_context"].encode()))
         except (InvalidToken, ValueError) as error:
@@ -135,8 +180,13 @@ class SessionManager:
         row = await asyncio.to_thread(
             self.session, actor, claims.get("session_id"), app_id, refresh=token
         )
+        context_row = row
+        if row["parent_session_id"]:
+            context_row = await asyncio.to_thread(
+                self.session, actor, row["parent_session_id"], app_id
+            )
         try:
-            context = json.loads(self.cipher.decrypt(row["dsm_context"].encode()))
+            context = json.loads(self.cipher.decrypt(context_row["dsm_context"].encode()))
         except InvalidToken as error:
             raise jwt.InvalidTokenError("Session key changed; login required") from error
         verified = await self.provider.profile(context)
@@ -158,4 +208,6 @@ class SessionManager:
                 .where(AppSession.id == row["id"])
                 .values(revoked_at=datetime.now(UTC), dsm_context="")
             )
+        if row["parent_session_id"]:
+            return None
         return json.loads(self.cipher.decrypt(row["dsm_context"].encode()))

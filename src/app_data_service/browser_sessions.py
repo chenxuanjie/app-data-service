@@ -122,6 +122,48 @@ class BrowserSessions:
             raise HTTPException(401, "session_rejected")
         return dict(row)
 
+    def prepare_device_login(self, identifier):
+        """Allow a fresh pairing after the phone revokes the browser's TV session."""
+        with self.transaction(identifier) as (c, digest):
+            row = (
+                c.execute(
+                    sa.text(
+                        "SELECT login_started, refresh_ciphertext FROM core.browser_sessions "
+                        "WHERE id_hash=:id AND revoked_at IS NULL AND expires_at>now() FOR UPDATE"
+                    ),
+                    {"id": digest},
+                )
+                .mappings()
+                .one_or_none()
+            )
+            if row is None:
+                raise HTTPException(401, "session_rejected")
+            encrypted = row["refresh_ciphertext"]
+            if encrypted is None:
+                if row["login_started"]:
+                    raise HTTPException(409, "session_busy")
+                return
+            try:
+                token = self.sessions.cipher.decrypt(encrypted.encode()).decode()
+                claims = self.sessions.authority.claims(
+                    token,
+                    audience=REFRESH_AUDIENCE,
+                    maximum_age=REFRESH_LIFETIME,
+                    app_id=self.app_id,
+                )
+                self.sessions.session(claims["sub"], claims["session_id"], self.app_id)
+            except (jwt.InvalidTokenError, InvalidToken):
+                c.execute(
+                    sa.text(
+                        "UPDATE core.browser_sessions SET refresh_ciphertext=NULL, "
+                        "login_started=false, expires_at=now()+interval '10 minutes' "
+                        "WHERE id_hash=:id"
+                    ),
+                    {"id": digest},
+                )
+                return
+            raise HTTPException(409, "session_busy")
+
     def begin_login(self, identifier):
         with self.transaction(identifier) as (c, digest):
             found = c.execute(

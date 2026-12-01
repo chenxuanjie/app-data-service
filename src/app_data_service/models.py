@@ -58,6 +58,10 @@ class AppSession(Base):
     id: Mapped[UUID] = mapped_column(sa.Uuid, primary_key=True)
     user_id: Mapped[str] = mapped_column(sa.ForeignKey("core.users.id"))
     app_id: Mapped[str] = mapped_column(sa.ForeignKey("core.apps.id"))
+    parent_session_id: Mapped[UUID | None] = mapped_column(
+        sa.ForeignKey("core.app_sessions.id", ondelete="CASCADE")
+    )
+    device_kind: Mapped[str | None] = mapped_column(sa.Text)
     refresh_hash: Mapped[str] = mapped_column(sa.Text)
     dsm_context: Mapped[str] = mapped_column(sa.Text)
     expires_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True))

@@ -143,7 +143,8 @@ def build_router(runtime, *, router=None, prefix="/v1/apps/{application_id}"):
         context = await asyncio.to_thread(
             sessions.revoke, claims["sub"], claims.get("session_id"), app_id
         )
-        await sessions.provider.logout(context)
+        if context:
+            await sessions.provider.logout(context)
         return {"revoked": True}
 
     return router
