@@ -4,9 +4,11 @@ import json
 from types import SimpleNamespace
 
 import httpx
+import pytest
 from test_sessions import authenticated as authenticated
 from test_xy_car_station_data import sign_in
 
+from app_data_service.modules.board_game_agent import loomex
 from app_data_service.modules.xy_car_app import assistant
 
 RUN = {
@@ -21,7 +23,10 @@ RUN = {
 }
 
 
-def test_assistant_streams_from_default_provider_for_xy_account(monkeypatch, request):
+@pytest.mark.parametrize("selected_model", [None, "gpt-6-sol"])
+def test_assistant_streams_from_default_provider_for_xy_account(
+    monkeypatch, request, selected_model
+):
     monkeypatch.setenv("APP_DATA_BOARD_LOOMEX_API_KEY", "provider-fixture")
     monkeypatch.setenv("APP_DATA_BOARD_LOOMEX_BASE_URL", "https://provider.test/v1")
     client, *_ = request.getfixturevalue("authenticated")
@@ -30,10 +35,16 @@ def test_assistant_streams_from_default_provider_for_xy_account(monkeypatch, req
     calls = []
 
     def upstream(model_request):
-        assert str(model_request.url) == "https://provider.test/v1/responses"
         assert model_request.headers["Authorization"] == "Bearer provider-fixture"
+        if model_request.method == "GET":
+            assert str(model_request.url) == "https://provider.test/v1/models"
+            return httpx.Response(
+                200,
+                json={"data": [{"id": "gpt-6-sol"}, {"id": "unapproved-model"}]},
+            )
+        assert str(model_request.url) == "https://provider.test/v1/responses"
         payload = json.loads(model_request.content)
-        assert payload["model"] == assistant.DEFAULT_MODEL
+        assert payload["model"] == (selected_model or assistant.DEFAULT_MODEL)
         assert payload["store"] is False and payload["stream"] is True
         assert payload["reasoning"] == {"effort": "low"}
         assert "tools" not in payload
@@ -50,23 +61,30 @@ def test_assistant_streams_from_default_provider_for_xy_account(monkeypatch, req
             headers={"Content-Type": "text/event-stream"},
         )
 
-    monkeypatch.setattr(
-        assistant,
-        "httpx",
-        SimpleNamespace(
-            AsyncClient=lambda **options: httpx.AsyncClient(
-                transport=httpx.MockTransport(upstream), **options
-            ),
-            Timeout=httpx.Timeout,
-            HTTPError=httpx.HTTPError,
+    transport = SimpleNamespace(
+        AsyncClient=lambda **options: httpx.AsyncClient(
+            transport=httpx.MockTransport(upstream), **options
         ),
+        Timeout=httpx.Timeout,
+        HTTPError=httpx.HTTPError,
     )
+    monkeypatch.setattr(assistant, "httpx", transport)
+    monkeypatch.setattr(loomex, "httpx", transport)
     assert (
         client.post(assistant.PATH, headers={"X-App-ID": "xy_car_app"}, json=RUN).status_code == 401
     )
     assert client.post(assistant.PATH, headers=board_account, json=RUN).status_code == 401
+    models = assistant.PATH + "/models"
+    assert client.get(models, headers=board_account).status_code == 401
+    catalog = client.get(models, headers=xy_account)
+    assert catalog.status_code == 200
+    assert catalog.json()["default_model"] == assistant.DEFAULT_MODEL
+    assert [model["id"] for model in catalog.json()["data"]] == ["gpt-6-sol"]
+    payload = {**RUN, "forwardedProps": {**RUN["forwardedProps"], "model": "unapproved-model"}}
+    assert client.post(assistant.PATH, headers=xy_account, json=payload).status_code == 422
     assert not calls
-    response = client.post(assistant.PATH, headers=xy_account, json=RUN)
+    payload["forwardedProps"]["model"] = selected_model
+    response = client.post(assistant.PATH, headers=xy_account, json=payload)
     assert response.status_code == 200
     assert response.headers["Content-Type"].startswith("text/event-stream")
     events = [

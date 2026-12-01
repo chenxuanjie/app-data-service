@@ -14,7 +14,11 @@ from pydantic import BaseModel, Field, StringConstraints
 
 from app_data_service.dependencies import Actor
 from app_data_service.modules.board_game_agent.agent_runtime import DEFAULT_MODEL
-from app_data_service.modules.board_game_agent.loomex import loomex_base_url
+from app_data_service.modules.board_game_agent.loomex import (
+    AGENT_MODELS,
+    install_model_discovery,
+    loomex_base_url,
+)
 
 PATH = "/v1/apps/xy_car_app/ai/agent"
 RUN_ID = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{1,100}$")]
@@ -65,6 +69,7 @@ class Context(BaseModel):
     locale: Literal["zh", "en"] = "zh"
     topic: Literal["connection", "video"] = "connection"
     diagnostics: Diagnostics | None = None
+    model: SHORT_TEXT | None = None
 
 
 class Run(BaseModel):
@@ -78,7 +83,7 @@ def _event(kind, **payload):
     return "data: " + json.dumps({"type": kind, **payload}, ensure_ascii=False) + "\n\n"
 
 
-async def _model_output(run, key, base_url):
+async def _model_output(run, key, base_url, model):
     context = run.forwardedProps
     language = "Chinese" if context.locale == "zh" else "English"
     instructions = f"{INSTRUCTIONS} Reply in {language}. Diagnostic topic: {context.topic}."
@@ -100,7 +105,7 @@ async def _model_output(run, key, base_url):
         ) as client,
     ):
         stream = await client.responses.create(
-            model=DEFAULT_MODEL,
+            model=model,
             instructions=instructions,
             input=messages,
             store=False,
@@ -125,6 +130,9 @@ def install(router):
     key = os.environ.get("APP_DATA_BOARD_LOOMEX_API_KEY", "").strip()
     base_url = loomex_base_url() if key else None
     capacity = asyncio.Semaphore(4)
+    install_model_discovery(
+        router, PATH + "/models", allowed_models=AGENT_MODELS, default_model=DEFAULT_MODEL
+    )
 
     @router.post(PATH)
     async def assistant(run: Run, actor: Actor):
@@ -132,6 +140,11 @@ def install(router):
             raise HTTPException(503, "xy_car_model_not_configured")
         if run.messages[-1].role != "user":
             raise HTTPException(422, "xy_car_assistant_requires_user_message")
+        model = run.forwardedProps.model
+        if model is None:
+            model = DEFAULT_MODEL
+        if model not in AGENT_MODELS:
+            raise HTTPException(422, "xy_car_model_unsupported")
         scope = {"threadId": run.threadId, "runId": run.runId}
         message_id = run.runId + "-response"
 
@@ -142,7 +155,7 @@ def install(router):
                 try:
                     first = True
                     async with (
-                        aclosing(_model_output(run, key, base_url)) as output,
+                        aclosing(_model_output(run, key, base_url, model)) as output,
                         asyncio.timeout(120),
                     ):
                         async for delta in output:

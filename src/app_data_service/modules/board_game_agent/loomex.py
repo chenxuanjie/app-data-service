@@ -12,6 +12,19 @@ from fastapi.responses import JSONResponse
 from app_data_service.dependencies import Actor
 
 MODEL_LIST_MAX_BYTES = 512 * 1024
+AGENT_MODELS = frozenset(
+    {
+        "gpt-5.6",
+        "gpt-5.6-sol",
+        "gpt-5.6-terra",
+        "gpt-5.6-luna",
+        "gpt-6-astra",
+        "gpt-6-sol",
+        "gpt-6.1-sol",
+        "gpt-6.1-terra",
+        "gpt-6-luna",
+    }
+)
 
 
 def loomex_base_url():
@@ -29,8 +42,7 @@ def loomex_base_url():
     return base
 
 
-def install_model_discovery(router, path):
-    # Settings belong to this application module, not authentication or another app.
+def install_model_discovery(router, path, *, allowed_models=None, default_model=None):
     key = os.environ.get("APP_DATA_BOARD_LOOMEX_API_KEY", "").strip()
     base = loomex_base_url()
     capacity = asyncio.Semaphore(8)
@@ -83,6 +95,8 @@ def install_model_discovery(router, path):
                 model = entry.get("id") if isinstance(entry, dict) else None
                 if not isinstance(model, str) or not model.strip():
                     raise HTTPException(502, "loomex_model_list_invalid")
+                if allowed_models is not None and model not in allowed_models:
+                    continue
                 owner = entry.get("owned_by")
                 models.append(
                     {
@@ -95,6 +109,7 @@ def install_model_discovery(router, path):
             raise HTTPException(503, "loomex_unavailable") from None
         finally:
             capacity.release()
-        return JSONResponse(
-            {"object": "list", "data": models}, headers={"Cache-Control": "no-store"}
-        )
+        result = {"object": "list", "data": models}
+        if default_model is not None:
+            result["default_model"] = default_model
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})

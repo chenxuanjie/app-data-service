@@ -50,6 +50,7 @@ from .agent_runtime import (
     run_files,
     run_stop,
 )
+from .loomex import AGENT_MODELS
 
 logger = logging.getLogger(__name__)
 ID = re.compile(r"[A-Za-z0-9_-]{1,96}")
@@ -60,19 +61,6 @@ MAX_THREAD_RECORDS = 1024
 MAX_RUNS = 8
 MAX_TURNS_PER_THREAD = 32
 MAX_RESUMES_PER_TURN = 8
-MODELS = frozenset(
-    {
-        "gpt-5.6",
-        "gpt-5.6-sol",
-        "gpt-5.6-terra",
-        "gpt-5.6-luna",
-        "gpt-6-astra",
-        "gpt-6-sol",
-        "gpt-6.1-sol",
-        "gpt-6.1-terra",
-        "gpt-6-luna",
-    }
-)
 
 
 class RuleFile(BaseModel):
@@ -205,7 +193,7 @@ def _validate(body):
             and (not body.options.transient or bool(body.tools))
         )
         or (body.options.rule_files and not body.options.indexed_context)
-        or (body.options.model is not None and body.options.model not in MODELS)
+        or (body.options.model is not None and body.options.model not in AGENT_MODELS)
         or (body.options.model in {"gpt-6-astra", "gpt-6.1-sol"} and body.options.effort == "none")
     ):
         raise HTTPException(422, "unsupported_agent_options")
