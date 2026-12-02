@@ -92,3 +92,17 @@ def test_web_preparation_rejects_cross_app_origins_and_non_volume_mounts():
     api["services"]["api"]["volumes"] = []
     with pytest.raises(ValueError, match="existing API"):
         configure(api, web, origin="https://games.test", library_volume="existing")
+
+
+def test_default_previews_add_http_loopback_without_removing_existing_origins():
+    api, web = fixture()
+    applications = json.loads(api["services"]["api"]["environment"]["APP_DATA_APPLICATIONS"])
+    applications["board_game_agent"]["browser_allowed_origins"] = ["https://preview.test"]
+    api["services"]["api"]["environment"]["APP_DATA_APPLICATIONS"] = json.dumps(applications)
+    configured, _ = configure(api, web, origin="https://games.test")
+    result = json.loads(configured["services"]["api"]["environment"]["APP_DATA_APPLICATIONS"])
+    assert set(result["board_game_agent"]["browser_allowed_origins"]) == {
+        *module.LOCAL_PREVIEW_ORIGINS,
+        "https://preview.test",
+    }
+    assert result["zheri"] == applications["zheri"]

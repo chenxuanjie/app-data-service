@@ -134,6 +134,8 @@ Web Nginx 必须使用配套源码，且只读挂载 API 的现有内容卷到 `
   --api-output C:/private/api-compose-web.yaml `
   --web-output C:/private/board-web-compose.yaml `
   --browser-origin https://cznas.pp.ua:8084 `
+  --preview-origin http://localhost:8083 `
+  --preview-origin http://127.0.0.1:8083 `
   --preview-origin https://localhost:8084 `
   --preview-origin https://127.0.0.1:8084
 ```

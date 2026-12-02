@@ -2,7 +2,7 @@
 
 2026-10-26 更新：下表中的 /v1 路由是 Zheri 当前模块接口；新应用使用 /v1/apps/<app_id> 前缀。
 无应用签名的旧凭据不再接受，更新后可能需要重新登录一次。整体进度见
-[折日统一应用服务重构](../../../zheri/docs/unified-service-refactor.md)。
+[折日统一应用服务重构](../../zheri/docs/unified-service-refactor.md)。
 
 迁移 `0007_browser_sessions` 只新增 core.browser_sessions，业务表及账号/账本 ID 不改变。
 原生客户端继续使用系统安全存储与原生令牌接口；网页改为同源 HttpOnly Cookie，不返回刷新令牌。
@@ -12,7 +12,7 @@
 | GET /v1/client-config | 公开应用服务规范地址与浏览器会话启用状态，不含 NAS 配置或秘密 |
 | POST /v1/auth/browser/bootstrap | 校验来源后创建/恢复匿名 Cookie，并返回内存 CSRF token |
 | POST /v1/auth/browser/login | CSRF 校验，DSM 验证后绑定服务器会话 |
-| POST /v1/auth/browser/restore | 恢复 Cookie 会话、核验 DSM，返回短期访问令牌和用户标识 |
+| POST /v1/auth/browser/restore | 恢复 Cookie 会话、核验 DSM，返回短期访问令牌和当前应用的账号资料 |
 | POST /v1/auth/browser/logout | 先撤销浏览器会话，再撤销对应应用会话与 DSM 会话 |
 
 当前每个应用在 APP_DATA_APPLICATIONS 中配置 browser_origin 才启用浏览器会话，见 [当前契约](application-scope.md)。网页和 /api/ 同源，网关转发时移除 /api 前缀，

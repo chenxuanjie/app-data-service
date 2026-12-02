@@ -11,13 +11,20 @@ import yaml
 from app_data_service.client_address import trusted_proxy_networks
 from app_data_service.origins import browser_origin
 
+LOCAL_PREVIEW_ORIGINS = (
+    "http://127.0.0.1:8083",
+    "http://localhost:8083",
+    "https://127.0.0.1:8084",
+    "https://localhost:8084",
+)
+
 
 def configure(
     api,
     web,
     *,
     origin,
-    previews=(),
+    previews=None,
     library_volume=None,
     trusted_api_proxies=None,
     trusted_web_proxies=None,
@@ -27,6 +34,8 @@ def configure(
     applications = json.loads(environment.get("APP_DATA_APPLICATIONS", "{}"))
     settings = applications.setdefault("board_game_agent", {})
     origin = browser_origin(origin)
+    if previews is None:
+        previews = (*settings.get("browser_allowed_origins", ()), *LOCAL_PREVIEW_ORIGINS)
     allowed = sorted({browser_origin(v) for v in previews} - {origin})
     if len(allowed) > 16:
         raise ValueError("Too many browser preview origins")
@@ -105,7 +114,12 @@ def main():
     parser.add_argument("--api-output", type=Path, required=True)
     parser.add_argument("--web-output", type=Path, required=True)
     parser.add_argument("--browser-origin", default="https://cznas.pp.ua:8084")
-    parser.add_argument("--preview-origin", action="append", default=[])
+    parser.add_argument(
+        "--preview-origin",
+        action="append",
+        default=None,
+        help="Explicit origins; omitted keeps existing entries and adds local 8083/8084",
+    )
     parser.add_argument(
         "--library-volume",
         help="Actual existing Docker volume name; enables read-only Nginx delivery",

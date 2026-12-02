@@ -10,7 +10,7 @@ definition = ApplicationDefinition(
     id="board_game_agent",
     name="桌游助手",
     schema="board_game_agent",
-    public_file_areas=("library_store", "releases"),
+    public_file_areas=("library_store", "releases", "rule_evidence"),
     capabilities={
         "sync_protocols": [1],
         "entities": list(PERSONAL),

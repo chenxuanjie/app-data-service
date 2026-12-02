@@ -16,17 +16,23 @@ from app_data_service.dependencies import (
 from app_data_service.store import user_transaction
 
 from . import business
+from .agent_http import AgentService
 from .catalog_routes import install as install_catalog
-from .loomex import install as install_loomex
+from .loomex import install_model_discovery
+from .rule_evidence import install as install_rule_evidence
 from .tv_pairing import install as install_tv_pairing
 
 PREFIX = "/v1/apps/board_game_agent"
 
 
 def build_router(runtime):
-    router = application_router("board_game_agent")
-    install_loomex(router)
+    agent = AgentService(runtime.engine)
+    router = application_router("board_game_agent", lifespan=agent.lifespan)
+    agent_path = PREFIX + "/ai/agent"
+    install_model_discovery(router, agent_path + "/models")
+    agent.install(router, agent_path)
     install_catalog(router, runtime)
+    install_rule_evidence(router, runtime)
     install_tv_pairing(router, runtime)
 
     @router.post(PREFIX + "/community/sync-credentials")
@@ -64,7 +70,7 @@ def build_router(runtime):
         response.headers["Cache-Control"] = "no-store"
         actor = identity(request, credentials, app_id).user_id if credentials else None
         with user_transaction(runtime.engine, actor or "public-reader", app_id=app_id) as c:
-            result = c.scalar(sa.text("SELECT board_game_agent.public_counts()"))
+            result = business.public_counts(c)
             result["own_favorites"] = []
             result["own_votes"] = []
             if actor:

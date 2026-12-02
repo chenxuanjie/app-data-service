@@ -9,26 +9,36 @@ def metadata(monkeypatch):
     return importlib.import_module("ghcr_metadata").image_metadata
 
 
-def test_feature_build_has_branch_and_commit_without_stable_tags(metadata):
-    image, tags = metadata("Owner/API", "a" * 40, "refs/heads/feature/catalog", "0.5.0")
+@pytest.mark.parametrize(
+    ("event", "ref"),
+    [
+        ("push", "refs/heads/feature/catalog"),
+        ("push", "refs/heads/main"),
+        ("push", "refs/tags/v0.5.0"),
+        ("pull_request", "refs/pull/12/merge"),
+        ("workflow_dispatch", "refs/heads/main"),
+    ],
+)
+def test_ordinary_runs_use_unpublished_build_tag(metadata, event, ref):
+    image, tag, publish = metadata("Owner/API", "a" * 40, ref, "0.5.0", event)
     assert image == "ghcr.io/owner/api"
-    assert tags == [f"{image}:sha-{'a' * 40}", f"{image}:branch-feature-catalog"]
+    assert tag == f"{image}:build-{'a' * 40}"
+    assert publish is False
 
 
-def test_release_tag_must_match_project_version(metadata):
+def test_nas_release_tag_matches_project_version_and_publishes_nas(metadata):
     with pytest.raises(ValueError, match="must match"):
-        metadata("owner/api", "a" * 40, "refs/tags/v0.4.0", "0.5.0")
-    image, tags = metadata("owner/api", "a" * 40, "refs/tags/v0.5.0", "0.5.0")
-    assert f"{image}:0.5.0" in tags
-    assert f"{image}:latest" in tags
+        metadata("owner/api", "a" * 40, "refs/tags/api-nas-v0.4.0", "0.5.0", "push")
+    image, tag, publish = metadata(
+        "owner/api", "a" * 40, "refs/tags/api-nas-v0.5.0", "0.5.0", "push"
+    )
+    assert tag == f"{image}:nas"
+    assert publish is True
 
 
-def test_pull_request_does_not_get_branch_or_stable_tag(metadata):
-    image, tags = metadata("owner/api", "a" * 40, "refs/pull/12/merge", "0.5.0")
-    assert tags == [f"{image}:sha-{'a' * 40}"]
-
-
-def test_main_gets_latest_but_does_not_overwrite_version_tag(metadata):
-    image, tags = metadata("owner/api", "a" * 40, "refs/heads/main", "0.5.0")
-    assert f"{image}:latest" in tags
-    assert f"{image}:0.5.0" not in tags
+def test_explicit_dispatch_publishes_nas(metadata):
+    image, tag, publish = metadata(
+        "owner/api", "a" * 40, "refs/heads/main", "0.5.0", "workflow_dispatch", "publish-nas"
+    )
+    assert tag == f"{image}:nas"
+    assert publish is True
