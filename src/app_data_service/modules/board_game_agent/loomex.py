@@ -1,0 +1,115 @@
+"""Authenticated model discovery for the configured Loomex provider."""
+
+import asyncio
+import json
+import os
+from urllib.parse import urlsplit
+
+import httpx
+from fastapi import HTTPException
+from fastapi.responses import JSONResponse
+
+from app_data_service.dependencies import Actor
+
+MODEL_LIST_MAX_BYTES = 512 * 1024
+AGENT_MODELS = frozenset(
+    {
+        "gpt-5.6",
+        "gpt-5.6-sol",
+        "gpt-5.6-terra",
+        "gpt-5.6-luna",
+        "gpt-6-astra",
+        "gpt-6-sol",
+        "gpt-6.1-sol",
+        "gpt-6.1-terra",
+        "gpt-6-luna",
+    }
+)
+
+
+def loomex_base_url():
+    base = os.environ.get("APP_DATA_BOARD_LOOMEX_BASE_URL", "https://www.loomex.lol/v1").rstrip("/")
+    parsed = urlsplit(base)
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("Loomex requires a fixed HTTPS upstream without credentials")
+    return base
+
+
+def install_model_discovery(router, path, *, allowed_models=None, default_model=None):
+    key = os.environ.get("APP_DATA_BOARD_LOOMEX_API_KEY", "").strip()
+    base = loomex_base_url()
+    capacity = asyncio.Semaphore(8)
+
+    def configured():
+        if not key:
+            raise HTTPException(503, "loomex_not_configured")
+
+    async def acquire_capacity():
+        try:
+            await asyncio.wait_for(capacity.acquire(), timeout=2)
+        except TimeoutError:
+            raise HTTPException(503, "loomex_busy") from None
+
+    @router.get(path)
+    async def list_models(actor: Actor):
+        configured()
+        await acquire_capacity()
+        try:
+            async with (
+                asyncio.timeout(15),
+                httpx.AsyncClient(trust_env=False, follow_redirects=False) as client,
+                client.stream(
+                    "GET",
+                    base + "/models",
+                    headers={
+                        "Authorization": "Bearer " + key,
+                        "Accept": "application/json",
+                        "Accept-Encoding": "identity",
+                    },
+                ) as upstream,
+            ):
+                if upstream.status_code == 429:
+                    raise HTTPException(429, "loomex_upstream_unavailable")
+                upstream.raise_for_status()
+                body = bytearray()
+                async for chunk in upstream.aiter_bytes():
+                    if len(body) + len(chunk) > MODEL_LIST_MAX_BYTES:
+                        raise HTTPException(502, "loomex_model_list_invalid")
+                    body.extend(chunk)
+            try:
+                payload = json.loads(body)
+            except (ValueError, RecursionError):
+                raise HTTPException(502, "loomex_model_list_invalid") from None
+            entries = payload.get("data") if isinstance(payload, dict) else None
+            if not isinstance(entries, list):
+                raise HTTPException(502, "loomex_model_list_invalid")
+            models = []
+            for entry in entries:
+                model = entry.get("id") if isinstance(entry, dict) else None
+                if not isinstance(model, str) or not model.strip():
+                    raise HTTPException(502, "loomex_model_list_invalid")
+                if allowed_models is not None and model not in allowed_models:
+                    continue
+                owner = entry.get("owned_by")
+                models.append(
+                    {
+                        "id": model,
+                        "object": "model",
+                        "owned_by": owner if isinstance(owner, str) else "loomex",
+                    }
+                )
+        except (httpx.HTTPError, TimeoutError):
+            raise HTTPException(503, "loomex_unavailable") from None
+        finally:
+            capacity.release()
+        result = {"object": "list", "data": models}
+        if default_model is not None:
+            result["default_model"] = default_model
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
