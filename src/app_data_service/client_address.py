@@ -30,15 +30,17 @@ class TrustedClientAddress:
         return any(value.version == net.version and value in net for net in self.networks)
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] in {"http", "websocket"} and scope.get("client") and self.networks:
+        if scope["type"] in {"http", "websocket"} and scope.get("client"):
+            forwarded = [
+                value
+                for key, value in scope.get("headers", ())
+                if key.lower() == b"x-forwarded-for"
+            ]
+            resolved = not forwarded
             try:
                 peer = address(scope["client"][0])
                 if self.trusted(peer):
-                    forwarded = [
-                        value
-                        for key, value in scope.get("headers", ())
-                        if key.lower() == b"x-forwarded-for"
-                    ]
+                    resolved = False
                     if len(forwarded) == 1 and len(forwarded[0]) <= 2048:
                         hops = forwarded[0].decode("ascii").split(",")
                         if not 1 <= len(hops) <= 16:
@@ -51,7 +53,13 @@ class TrustedClientAddress:
                         for client in reversed(chain):
                             if not self.trusted(client):
                                 scope = {**scope, "client": (str(client), 0)}
+                                resolved = True
                                 break
             except (ValueError, UnicodeError):
-                pass  # Malformed/ambiguous headers never replace the actual peer.
+                resolved = False
+            if not resolved:
+                scope = {
+                    **scope,
+                    "state": {**scope.get("state", {}), "client_address_unresolved": True},
+                }
         await self.app(scope, receive, send)

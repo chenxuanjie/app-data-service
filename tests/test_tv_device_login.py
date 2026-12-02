@@ -93,6 +93,99 @@ def test_native_pairing_is_single_use_and_revocable_by_its_owner(authenticated):
     )
 
 
+@pytest.mark.parametrize("kind", ["android", "web"])
+def test_nearby_sign_in_requires_the_selected_receiver_to_confirm(authenticated, db, kind):
+    _, _, authority, manager = authenticated
+    app = create_app(
+        db.runtime,
+        authority,
+        "https://games.test/api/powersync",
+        sessions=manager,
+        application_settings={"board_game_agent": {"browser_origin": "https://games.test"}},
+    )
+    headers = {"X-App-ID": "board_game_agent"}
+    receiver_headers = {**headers, "Origin": "https://games.test"} if kind == "web" else headers
+    with (
+        TestClient(
+            app, base_url="https://games.test", headers=headers, client=("192.168.40.31", 39000)
+        ) as phone,
+        TestClient(
+            app, base_url="https://games.test", headers=headers, client=("192.168.41.32", 39000)
+        ) as remote,
+        TestClient(
+            app,
+            base_url="https://games.test",
+            headers=receiver_headers,
+            client=("192.168.40.52", 39001),
+        ) as tv,
+    ):
+        user = login(phone)
+        token = bearer(user)
+        if kind == "web":
+            boot = tv.post("/v1/apps/board_game_agent/auth/browser/bootstrap", json={})
+            tv.headers["X-CSRF-Token"] = boot.json()["csrf_token"]
+        start(tv, kind)  # Older clients did not opt in to discovery.
+        opened = tv.post(PREFIX + "/start", json={"kind": kind, "discoverable": True}).json()
+        tv_id = opened["discovery_id"]
+        receiver = {"kind": kind, "device_key": opened["device_key"]}
+        assert phone.get(PREFIX + "/nearby").status_code == 401
+        assert phone.get(PREFIX + "/nearby", headers=token).json() == {
+            "devices": [{"id": tv_id, "kind": kind}]
+        }
+        forged = {**token, "X-Forwarded-For": "192.168.40.31"}
+        assert remote.get(PREFIX + "/nearby", headers=forged).json() == {"devices": []}
+        route = PREFIX + f"/nearby/{tv_id}/request"
+        assert remote.post(route, headers=forged).status_code == 404
+        requested = phone.post(route, headers=token)
+        assert requested.status_code == 200, requested.text
+        assert requested.json() == {"status": "requested"}
+        assert phone.get(PREFIX + "/nearby", headers=token).json() == {"devices": []}
+        assert phone.post(route, headers=token).status_code == 404
+        pending = tv.post(PREFIX + "/poll", json=receiver).json()
+        assert set(pending) == {"status", "confirmation_id", "account_name"}
+        assert pending["status"] == "confirmation_required"
+        assert pending["account_name"] == user["display_name"]
+        rejected = tv.post(PREFIX + "/poll", json={**receiver, "confirmation_id": tv_id})
+        assert rejected.json() == pending
+        accepted = tv.post(
+            PREFIX + "/poll", json={**receiver, "confirmation_id": pending["confirmation_id"]}
+        )
+        assert accepted.status_code == 200, accepted.text
+        assert accepted.json()["status"] == "approved"
+        assert accepted.json()["user_id"] == user["user_id"]
+        assert ("refresh_token" in accepted.json()) == (kind == "android")
+        assert tv.post(PREFIX + "/poll", json=receiver).json() == {"status": "expired"}
+
+
+def test_nearby_is_disabled_when_a_trusted_proxy_does_not_report_the_client(authenticated, db):
+    _, _, authority, manager = authenticated
+    app = create_app(
+        db.runtime,
+        authority,
+        "https://games.test/api/powersync",
+        sessions=manager,
+        trusted_proxies=("192.0.2.100",),
+    )
+    with TestClient(
+        app, headers={"X-App-ID": "board_game_agent"}, client=("192.0.2.100", 39000)
+    ) as proxy:
+        body = {"kind": "android", "discoverable": True}
+        unresolved = proxy.post(PREFIX + "/start", json=body)
+        assert unresolved.status_code == 200
+        assert "discovery_id" not in unresolved.json()
+        resolved = proxy.post(
+            PREFIX + "/start", json=body, headers={"X-Forwarded-For": "192.168.40.52"}
+        )
+        assert resolved.status_code == 200
+        assert "discovery_id" in resolved.json()
+        token = bearer(login(proxy))
+        assert proxy.get(PREFIX + "/nearby", headers=token).json() == {"devices": []}
+        nearby = proxy.get(
+            PREFIX + "/nearby", headers={**token, "X-Forwarded-For": "192.168.40.31"}
+        )
+        assert nearby.json()["devices"][0]["id"] == resolved.json()["discovery_id"]
+
+
 def test_web_pairing_uses_origin_csrf_and_initiating_cookie(authenticated, db):
     client, _, authority, manager = authenticated
     client.headers["X-App-ID"] = "board_game_agent"
