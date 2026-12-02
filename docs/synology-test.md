@@ -32,7 +32,7 @@ fastapi-0.2.0中的0.2.0是本项目API服务版本；FastAPI框架依赖自身�
 旧的一体TAR、reports和冗余交付目录已清理。包名使用英文组件名和软件版本；镜像架构、基础系统变体、完整构建标签及摘要记录在metadata中。
 在release根目录执行 `sha256sum -c metadata/checksums.sha256` 可核对三个文件。
 
-折日 APK 位于 `C:/Study/MyCode/MyProject/zheri/release/zheri-0.11.0+60.apk`。
+折日 APK 位于 `C:/Study/MyCode/MyProject/apps/zheri/release/zheri-0.11.0+60.apk`。
 本次仅生成本地文件，没有上传到 WebDAV 或更新远程 OTA。
 
 ## 环境与部署
