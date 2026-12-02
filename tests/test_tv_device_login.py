@@ -71,9 +71,13 @@ def test_tv_remote_keys_require_both_bound_sessions_and_are_delivered_once(authe
     assert post("key", phone, {"key": "power"}).status_code == 422
     assert post("key", phone, {"key": "right"}).status_code == 200
     assert post("key", phone, {"key": "select"}).status_code == 200
+    for key in ("home", "previousPage", "nextPage"):
+        assert post("key", phone, {"key": key}).status_code == 200
     assert post("read", phone).status_code == 404
     assert post("read", another_phone).status_code == 404
-    assert post("read", tv).json() == {"keys": ["right", "select"]}
+    assert post("read", tv).json() == {
+        "keys": ["right", "select", "home", "previousPage", "nextPage"],
+    }
     assert post("read", tv).json() == {"keys": []}
     assert post("key", phone, {"key": "back"}).status_code == 200
     with user_transaction(db.runtime, tv["user_id"], app_id="board_game_agent") as c:

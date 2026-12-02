@@ -41,7 +41,9 @@ class Heartbeat(BaseModel):
 
 class RemoteKey(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    key: Literal["up", "down", "left", "right", "select", "back"]
+    key: Literal[
+        "up", "down", "left", "right", "select", "back", "home", "previousPage", "nextPage"
+    ]
 
 
 def install(router, runtime):
