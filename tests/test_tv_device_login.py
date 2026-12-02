@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
+from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
@@ -36,6 +37,57 @@ def start(client, kind="android"):
     assert response.status_code == 200, response.text
     data = response.json()
     return data["code"], {"kind": kind, "device_key": data["device_key"]}
+
+
+@pytest.mark.parametrize("kind", ["android", "web"])
+def test_signed_in_tv_is_only_discoverable_and_connectable_within_its_account(
+    authenticated, db, kind
+):
+    client, _, _, _ = authenticated
+    client.headers["X-App-ID"] = "board_game_agent"
+    phone, tv, other = login(client), login(client), login(client, "bob")
+    tv_id = str(uuid4())
+    online = f"{PREFIX}/online"
+    route = f"{online}/{tv_id}"
+
+    def heartbeat():
+        response = client.post(f"{route}/heartbeat", headers=bearer(tv), json={"kind": kind})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def status(expected):
+        response = client.get(online, headers=bearer(phone))
+        assert response.status_code == 200, response.text
+        assert response.json() == {"devices": [{"id": tv_id, "kind": kind, "status": expected}]}
+
+    assert client.get(online).status_code == 401
+    assert heartbeat() == {"connected": False}
+    status("available")
+    assert client.get(online, headers=bearer(tv)).json() == {"devices": []}
+    assert client.get(online, headers=bearer(other)).json() == {"devices": []}
+    assert client.post(f"{route}/connect", headers=bearer(other)).status_code == 404
+    assert client.post(f"{route}/connect", headers=bearer(tv)).status_code == 404
+    assert client.post(f"{route}/connect", headers=bearer(phone)).json() == {"requested": True}
+    status("connecting")
+    assert heartbeat() == {"connected": True}
+    status("connected")
+    assert client.post(f"{route}/connect", headers=bearer(phone)).json() == {"requested": True}
+    status("connected")
+    assert client.post(f"{route}/stop", headers=bearer(phone)).status_code == 200
+    status("connected")
+
+    with user_transaction(db.runtime, other["user_id"], app_id="board_game_agent") as c:
+        assert c.scalar(sa.text("SELECT count(*) FROM board_game_agent.tv_online")) == 0
+    with user_transaction(db.runtime, tv["user_id"], app_id="xy_car") as c:
+        assert c.scalar(sa.text("SELECT count(*) FROM board_game_agent.tv_online")) == 0
+    with user_transaction(db.runtime, tv["user_id"], app_id="board_game_agent") as c:
+        c.execute(sa.text("UPDATE board_game_agent.tv_online SET online_until=now()"))
+    assert client.get(online, headers=bearer(phone)).json() == {"devices": []}
+    assert client.post(f"{route}/connect", headers=bearer(phone)).status_code == 404
+    assert heartbeat() == {"connected": False}
+    status("available")
+    assert client.post(f"{route}/stop", headers=bearer(tv)).status_code == 200
+    assert client.get(online, headers=bearer(phone)).json() == {"devices": []}
 
 
 def test_native_pairing_is_single_use_and_revocable_by_its_owner(authenticated):
