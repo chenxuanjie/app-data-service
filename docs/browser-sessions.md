@@ -2,7 +2,7 @@
 
 2026-10-26 更新：下表中的 /v1 路由是 Zheri 当前模块接口；新应用使用 /v1/apps/<app_id> 前缀。
 无应用签名的旧凭据不再接受，更新后可能需要重新登录一次。整体进度见
-[折日统一应用服务重构](../../../zheri/docs/unified-service-refactor.md)。
+[折日统一应用服务重构](../../zheri/docs/unified-service-refactor.md)。
 
 迁移 `0007_browser_sessions` 只新增 core.browser_sessions，业务表及账号/账本 ID 不改变。
 原生客户端继续使用系统安全存储与原生令牌接口；网页改为同源 HttpOnly Cookie，不返回刷新令牌。

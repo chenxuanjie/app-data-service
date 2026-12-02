@@ -54,7 +54,18 @@ def browser_login(client):
     return result.json()
 
 
-def test_explicit_preview_origin_keeps_cookie_csrf_and_account_lifecycle(authenticated, db):
+@pytest.mark.parametrize(
+    "preview_origin",
+    [
+        "https://localhost:8084",
+        "https://127.0.0.1:8084",
+        "http://localhost:8083",
+        "http://127.0.0.1:8083",
+    ],
+)
+def test_explicit_preview_origin_keeps_cookie_csrf_and_account_lifecycle(
+    authenticated, db, preview_origin
+):
     _, _, authority, manager = authenticated
     app = create_app(
         db.runtime,
@@ -64,14 +75,16 @@ def test_explicit_preview_origin_keeps_cookie_csrf_and_account_lifecycle(authent
         application_settings={
             "zheri": {
                 "browser_origin": "https://web.test",
-                "browser_allowed_origins": ["https://localhost:8084"],
+                "browser_allowed_origins": [preview_origin],
             }
         },
     )
     with TestClient(
         app,
-        base_url="https://localhost:8084",
-        headers={"Origin": "https://localhost:8084", "X-App-ID": "zheri"},
+        # The local proxy connects to the HTTPS API; HTTPX does not implement
+        # Chromium's Secure-cookie exception for loopback browser origins.
+        base_url="https://api.test",
+        headers={"Origin": preview_origin, "X-App-ID": "zheri"},
     ) as client:
         assert "Secure" in bootstrap(client).headers["set-cookie"]
         account = browser_login(client)
@@ -79,7 +92,7 @@ def test_explicit_preview_origin_keeps_cookie_csrf_and_account_lifecycle(authent
         assert client.post("/v1/auth/browser/restore", json={}).status_code == 200
         client.headers["Origin"] = "https://evil.test"
         assert client.post("/v1/auth/browser/restore", json={}).status_code == 403
-        client.headers["Origin"] = "https://localhost:8084"
+        client.headers["Origin"] = preview_origin
         client.headers.pop("X-CSRF-Token")
         assert client.post("/v1/auth/browser/restore", json={}).status_code == 403
 
