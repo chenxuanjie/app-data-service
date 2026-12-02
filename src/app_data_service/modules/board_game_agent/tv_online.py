@@ -1,13 +1,14 @@
 """Presence and connection state shared by the signed-in TV and phone."""
 
 import asyncio
+import json
 from typing import Literal
 from uuid import UUID, uuid4
 
 import sqlalchemy as sa
 from fastapi import HTTPException
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from app_data_service.dependencies import Actor
 from app_data_service.store import user_transaction
@@ -44,6 +45,12 @@ class RemoteKey(BaseModel):
     key: Literal[
         "up", "down", "left", "right", "select", "back", "home", "previousPage", "nextPage"
     ]
+
+
+class RemoteOpen(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    gameId: str = Field(min_length=1, max_length=200, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
+    target: Literal["detail", "rulebook"]
 
 
 def install(router, runtime):
@@ -172,7 +179,7 @@ def install(router, runtime):
             result["remoteId"] = linked[0]
         return respond(result)
 
-    def phone_remote(tv_id, remote_id, actor, key=None, *, disconnect=False):
+    def phone_remote(tv_id, remote_id, actor, command=None, *, disconnect=False):
         if disconnect:
             update = """phone_session_id=NULL, acknowledged=false, remote_id=NULL,
                         remote_until=NULL, commands='[]'::jsonb"""
@@ -180,7 +187,7 @@ def install(router, runtime):
         else:
             update = "remote_until=now() + interval '30 seconds'"
             active = f"{REMOTE_ALIVE} AND {ONLINE}"
-        if key is not None:
+        if command is not None:
             update += """, commands=(
                 SELECT COALESCE(jsonb_agg(p.item ORDER BY p.ord), '[]'::jsonb)
                 FROM (
@@ -189,8 +196,8 @@ def install(router, runtime):
                     WHERE (item->>'until')::timestamptz > now()
                     ORDER BY ord DESC LIMIT 11
                 ) AS p
-            ) || jsonb_build_array(jsonb_build_object(
-                'key', CAST(:key AS text), 'until', now() + interval '3 seconds'))"""
+            ) || jsonb_build_array(CAST(:command AS jsonb) ||
+                jsonb_build_object('until', now() + interval '3 seconds'))"""
             active += " AND tv.acknowledged"
         with scope(actor) as c:
             row = c.execute(
@@ -200,7 +207,7 @@ def install(router, runtime):
                       AND {active}
                     RETURNING acknowledged
                 """),
-                params(actor, id=tv_id, remote=remote_id, key=key),
+                params(actor, id=tv_id, remote=remote_id, command=json.dumps(command)),
             ).first()
         if disconnect:
             return respond({"disconnected": True})
@@ -216,7 +223,14 @@ def install(router, runtime):
     @router.post(PREFIX + "/online/{tv_id}/remote/{remote_id}/key")
     async def remote_key(tv_id: UUID, remote_id: UUID, body: RemoteKey, actor: Actor):
         runtime.auth_quota.consume(APP, [(("tv-remote-key", actor.session_id), 240)])
-        return await asyncio.to_thread(phone_remote, tv_id, remote_id, actor, body.key)
+        return await asyncio.to_thread(phone_remote, tv_id, remote_id, actor, {"key": body.key})
+
+    @router.post(PREFIX + "/online/{tv_id}/remote/{remote_id}/open")
+    async def remote_open(tv_id: UUID, remote_id: UUID, body: RemoteOpen, actor: Actor):
+        runtime.auth_quota.consume(APP, [(("tv-remote-open", actor.session_id), 30)])
+        return await asyncio.to_thread(
+            phone_remote, tv_id, remote_id, actor, {"open": body.model_dump()}
+        )
 
     @router.post(PREFIX + "/online/{tv_id}/remote/{remote_id}/disconnect")
     async def remote_disconnect(tv_id: UUID, remote_id: UUID, actor: Actor):
@@ -242,7 +256,7 @@ def install(router, runtime):
                 commands = (
                     c.execute(
                         sa.text(f"""
-                        SELECT item->>'key' FROM {TABLE},
+                        SELECT item - 'until' FROM {TABLE},
                             jsonb_array_elements(commands) WITH ORDINALITY AS q(item, ord)
                         WHERE user_id=:user AND id=:id
                           AND (item->>'until')::timestamptz > now()
@@ -259,7 +273,10 @@ def install(router, runtime):
                     ),
                     values,
                 )
-        return respond({"keys": commands})
+        result = {"keys": [item["key"] for item in commands if "key" in item]}
+        if any("open" in item for item in commands):
+            result["commands"] = commands
+        return respond(result)
 
     @router.post(PREFIX + "/online/{tv_id}/remote/{remote_id}/read")
     async def remote_read(tv_id: UUID, remote_id: UUID, actor: Actor):

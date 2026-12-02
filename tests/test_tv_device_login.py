@@ -73,10 +73,21 @@ def test_tv_remote_keys_require_both_bound_sessions_and_are_delivered_once(authe
     assert post("key", phone, {"key": "select"}).status_code == 200
     for key in ("home", "previousPage", "nextPage"):
         assert post("key", phone, {"key": key}).status_code == 200
+    launch = {"gameId": "sample-1", "target": "rulebook"}
+    assert post("open", another_phone, launch).status_code == 404
+    assert post("open", other, launch).status_code == 404
+    assert (
+        post("open", phone, {"gameId": "https://other.test", "target": "detail"}).status_code == 422
+    )
+    assert post("open", phone, launch).status_code == 200
     assert post("read", phone).status_code == 404
     assert post("read", another_phone).status_code == 404
     assert post("read", tv).json() == {
         "keys": ["right", "select", "home", "previousPage", "nextPage"],
+        "commands": [
+            *({"key": key} for key in ("right", "select", "home", "previousPage", "nextPage")),
+            {"open": launch},
+        ],
     }
     assert post("read", tv).json() == {"keys": []}
     assert post("key", phone, {"key": "back"}).status_code == 200
