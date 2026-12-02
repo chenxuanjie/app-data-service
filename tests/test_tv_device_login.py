@@ -39,6 +39,57 @@ def start(client, kind="android"):
     return data["code"], {"kind": kind, "device_key": data["device_key"]}
 
 
+def test_tv_remote_keys_require_both_bound_sessions_and_are_delivered_once(authenticated, db):
+    client, _, _, _ = authenticated
+    client.headers["X-App-ID"] = "board_game_agent"
+    phone, tv, another_phone, other = (
+        login(client),
+        login(client),
+        login(client),
+        login(client, "bob"),
+    )
+    route = f"{PREFIX}/online/{uuid4()}"
+    heartbeat = f"{route}/heartbeat?remote=true"
+    payload = {"kind": "web"}
+    assert client.post(heartbeat, headers=bearer(tv), json=payload).status_code == 200
+    opened = client.post(f"{route}/connect?remote=true", headers=bearer(phone))
+    assert opened.status_code == 200, opened.text
+    remote = f"{route}/remote/{opened.json()['remoteId']}"
+
+    def post(action, session, body=None):
+        return client.post(f"{remote}/{action}", headers=bearer(session), json=body)
+
+    assert post("status", phone).json() == {"connected": False}
+    assert post("key", phone, {"key": "up"}).status_code == 404
+    assert client.post(heartbeat, headers=bearer(tv), json=payload).json() == {
+        "connected": True,
+        "remoteId": opened.json()["remoteId"],
+    }
+    assert post("status", phone).json() == {"connected": True}
+    assert post("key", another_phone, {"key": "up"}).status_code == 404
+    assert post("key", other, {"key": "up"}).status_code == 404
+    assert post("key", phone, {"key": "power"}).status_code == 422
+    assert post("key", phone, {"key": "right"}).status_code == 200
+    assert post("key", phone, {"key": "select"}).status_code == 200
+    assert post("read", phone).status_code == 404
+    assert post("read", another_phone).status_code == 404
+    assert post("read", tv).json() == {"keys": ["right", "select"]}
+    assert post("read", tv).json() == {"keys": []}
+    assert post("key", phone, {"key": "back"}).status_code == 200
+    with user_transaction(db.runtime, tv["user_id"], app_id="board_game_agent") as c:
+        c.execute(
+            sa.text("""
+            UPDATE board_game_agent.tv_online
+            SET commands='[{"key":"back","until":"2000-01-01T00:00:00Z"}]'::jsonb
+        """)
+        )
+    assert post("read", tv).json() == {"keys": []}
+    assert post("disconnect", phone).json() == {"disconnected": True}
+    assert post("read", tv).status_code == 404
+    assert post("key", phone, {"key": "up"}).status_code == 404
+    assert client.post(heartbeat, headers=bearer(tv), json=payload).json() == {"connected": False}
+
+
 @pytest.mark.parametrize("kind", ["android", "web"])
 def test_signed_in_tv_is_only_discoverable_and_connectable_within_its_account(
     authenticated, db, kind

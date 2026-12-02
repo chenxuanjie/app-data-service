@@ -1,7 +1,8 @@
 """Presence and connection state shared by the signed-in TV and phone."""
 
+import asyncio
 from typing import Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import sqlalchemy as sa
 from fastapi import HTTPException
@@ -25,11 +26,22 @@ ONLINE = """
           ))
     )
 """
+PHONE_ACTIVE = """
+    EXISTS (SELECT 1 FROM core.app_sessions p WHERE p.id=tv.phone_session_id
+        AND p.app_id=:app AND p.parent_session_id IS NULL
+        AND p.revoked_at IS NULL AND p.expires_at > now())
+"""
+REMOTE_ALIVE = "tv.remote_id=:remote AND tv.remote_until > now()"
 
 
 class Heartbeat(BaseModel):
     model_config = ConfigDict(extra="forbid")
     kind: Literal["android", "web"]
+
+
+class RemoteKey(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    key: Literal["up", "down", "left", "right", "select", "back"]
 
 
 def install(router, runtime):
@@ -46,9 +58,9 @@ def install(router, runtime):
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
     @router.post(PREFIX + "/online/{tv_id}/heartbeat")
-    def heartbeat(tv_id: UUID, body: Heartbeat, actor: Actor):
+    def heartbeat(tv_id: UUID, body: Heartbeat, actor: Actor, remote: bool = False):
         runtime.auth_quota.consume(APP, [(("tv-online-heartbeat", actor.session_id), 60)])
-        values = params(actor, id=tv_id, kind=body.kind)
+        values = params(actor, id=tv_id, kind=body.kind, supports_remote=remote)
         with scope(actor) as c:
             c.exec_driver_sql("SET LOCAL lock_timeout = '3s'")
             c.execute(
@@ -57,9 +69,12 @@ def install(router, runtime):
             )
             saved = c.scalar(
                 sa.text(f"""
-                    INSERT INTO {TABLE} AS tv (user_id, id, tv_session_id, kind, online_until)
-                    VALUES (:user, :id, :session, :kind, now() + interval '30 seconds')
-                    ON CONFLICT (user_id, id) DO UPDATE SET online_until=excluded.online_until
+                    INSERT INTO {TABLE} AS tv
+                        (user_id, id, tv_session_id, kind, online_until, supports_remote)
+                    VALUES (:user, :id, :session, :kind, now() + interval '30 seconds',
+                        :supports_remote)
+                    ON CONFLICT (user_id, id) DO UPDATE SET
+                        online_until=excluded.online_until, supports_remote=excluded.supports_remote
                     WHERE tv.tv_session_id=:session AND tv.kind=:kind
                     RETURNING id
                 """),
@@ -67,19 +82,19 @@ def install(router, runtime):
             )
             if saved is None:
                 raise HTTPException(409, "tv_online_id_in_use")
-            confirmed = c.scalar(
+            confirmed = c.execute(
                 sa.text(f"""
                     UPDATE {TABLE} AS tv SET acknowledged=true
-                    WHERE tv.user_id=:user AND tv.id=:id AND EXISTS (
-                        SELECT 1 FROM core.app_sessions p WHERE p.id=tv.phone_session_id
-                          AND p.app_id=:app AND p.parent_session_id IS NULL
-                          AND p.revoked_at IS NULL AND p.expires_at > now()
-                    )
-                    RETURNING id
+                    WHERE tv.user_id=:user AND tv.id=:id AND {PHONE_ACTIVE}
+                      AND (tv.remote_until IS NULL OR tv.remote_until > now())
+                    RETURNING remote_id::text
                 """),
                 values,
-            )
-        return respond({"connected": confirmed is not None})
+            ).first()
+        result = {"connected": confirmed is not None}
+        if confirmed is not None and confirmed[0] is not None:
+            result["remoteId"] = confirmed[0]
+        return respond(result)
 
     @router.post(PREFIX + "/online/{tv_id}/stop")
     def stop(tv_id: UUID, actor: Actor):
@@ -106,7 +121,8 @@ def install(router, runtime):
             rows = c.execute(
                 sa.text(f"""
                     SELECT tv.id, tv.kind,
-                       CASE WHEN tv.phone_session_id IS DISTINCT FROM :session THEN 'available'
+                       CASE WHEN tv.phone_session_id IS DISTINCT FROM :session
+                                 OR tv.remote_until <= now() THEN 'available'
                             WHEN tv.acknowledged THEN 'connected' ELSE 'connecting' END AS status
                     FROM {TABLE} AS tv WHERE tv.user_id=:user AND tv.tv_session_id<>:session
                       AND {ONLINE}
@@ -124,22 +140,126 @@ def install(router, runtime):
             )
 
     @router.post(PREFIX + "/online/{tv_id}/connect")
-    def connect(tv_id: UUID, actor: Actor):
+    def connect(tv_id: UUID, actor: Actor, remote: bool = False):
         require_phone(actor)
         runtime.auth_quota.consume(APP, [(("tv-online-connect", actor.session_id), 30)])
+        new_remote_id = uuid4() if remote else None
         with scope(actor) as c:
-            linked = c.scalar(
+            linked = c.execute(
                 sa.text(f"""
                     UPDATE {TABLE} AS tv
                     SET phone_session_id=:session,
-                        acknowledged=COALESCE(tv.phone_session_id=:session, false)
-                                     AND tv.acknowledged
+                        acknowledged=(CAST(:remote AS uuid) IS NULL OR NOT tv.supports_remote)
+                            AND tv.remote_id IS NULL
+                            AND COALESCE(tv.phone_session_id=:session, false) AND tv.acknowledged,
+                        remote_id=CASE WHEN tv.supports_remote THEN CAST(:remote AS uuid) END,
+                        remote_until=CASE
+                            WHEN tv.supports_remote AND CAST(:remote AS uuid) IS NOT NULL
+                            THEN now() + interval '30 seconds' END,
+                        commands='[]'::jsonb
                     WHERE tv.user_id=:user AND tv.id=:id AND tv.tv_session_id<>:session
                       AND {ONLINE}
-                    RETURNING id
+                    RETURNING remote_id::text
                 """),
-                params(actor, id=tv_id),
-            )
+                params(actor, id=tv_id, remote=new_remote_id),
+            ).first()
             if linked is None:
                 raise HTTPException(404, "tv_online_unavailable")
-        return respond({"requested": True})
+        result = {"requested": True}
+        if linked[0] is not None:
+            result["remoteId"] = linked[0]
+        return respond(result)
+
+    def phone_remote(tv_id, remote_id, actor, key=None, *, disconnect=False):
+        if disconnect:
+            update = """phone_session_id=NULL, acknowledged=false, remote_id=NULL,
+                        remote_until=NULL, commands='[]'::jsonb"""
+            active = "tv.remote_id=:remote"
+        else:
+            update = "remote_until=now() + interval '30 seconds'"
+            active = f"{REMOTE_ALIVE} AND {ONLINE}"
+        if key is not None:
+            update += """, commands=(
+                SELECT COALESCE(jsonb_agg(p.item ORDER BY p.ord), '[]'::jsonb)
+                FROM (
+                    SELECT item, ord FROM jsonb_array_elements(tv.commands)
+                        WITH ORDINALITY AS q(item, ord)
+                    WHERE (item->>'until')::timestamptz > now()
+                    ORDER BY ord DESC LIMIT 11
+                ) AS p
+            ) || jsonb_build_array(jsonb_build_object(
+                'key', CAST(:key AS text), 'until', now() + interval '3 seconds'))"""
+            active += " AND tv.acknowledged"
+        with scope(actor) as c:
+            row = c.execute(
+                sa.text(f"""
+                    UPDATE {TABLE} AS tv SET {update}
+                    WHERE tv.user_id=:user AND tv.id=:id AND tv.phone_session_id=:session
+                      AND {active}
+                    RETURNING acknowledged
+                """),
+                params(actor, id=tv_id, remote=remote_id, key=key),
+            ).first()
+        if disconnect:
+            return respond({"disconnected": True})
+        if row is None:
+            raise HTTPException(404, "tv_remote_unavailable")
+        return respond({"connected": row.acknowledged})
+
+    @router.post(PREFIX + "/online/{tv_id}/remote/{remote_id}/status")
+    async def remote_status(tv_id: UUID, remote_id: UUID, actor: Actor):
+        runtime.auth_quota.consume(APP, [(("tv-remote-status", actor.session_id), 90)])
+        return await asyncio.to_thread(phone_remote, tv_id, remote_id, actor)
+
+    @router.post(PREFIX + "/online/{tv_id}/remote/{remote_id}/key")
+    async def remote_key(tv_id: UUID, remote_id: UUID, body: RemoteKey, actor: Actor):
+        runtime.auth_quota.consume(APP, [(("tv-remote-key", actor.session_id), 240)])
+        return await asyncio.to_thread(phone_remote, tv_id, remote_id, actor, body.key)
+
+    @router.post(PREFIX + "/online/{tv_id}/remote/{remote_id}/disconnect")
+    async def remote_disconnect(tv_id: UUID, remote_id: UUID, actor: Actor):
+        runtime.auth_quota.consume(APP, [(("tv-remote-disconnect", actor.session_id), 30)])
+        return await asyncio.to_thread(phone_remote, tv_id, remote_id, actor, disconnect=True)
+
+    def read_remote(tv_id, remote_id, actor):
+        with scope(actor) as c:
+            values = params(actor, id=tv_id, remote=remote_id)
+            row = c.execute(
+                sa.text(f"""
+                    SELECT commands FROM {TABLE} AS tv
+                    WHERE tv.user_id=:user AND tv.id=:id AND tv.tv_session_id=:session
+                      AND {REMOTE_ALIVE} AND tv.acknowledged AND {PHONE_ACTIVE}
+                    FOR UPDATE
+                """),
+                values,
+            ).first()
+            if row is None:
+                raise HTTPException(404, "tv_remote_unavailable")
+            commands = []
+            if row.commands:
+                commands = (
+                    c.execute(
+                        sa.text(f"""
+                        SELECT item->>'key' FROM {TABLE},
+                            jsonb_array_elements(commands) WITH ORDINALITY AS q(item, ord)
+                        WHERE user_id=:user AND id=:id
+                          AND (item->>'until')::timestamptz > now()
+                        ORDER BY ord
+                    """),
+                        values,
+                    )
+                    .scalars()
+                    .all()
+                )
+                c.execute(
+                    sa.text(
+                        f"UPDATE {TABLE} SET commands='[]'::jsonb WHERE user_id=:user AND id=:id"
+                    ),
+                    values,
+                )
+        return respond({"keys": commands})
+
+    @router.post(PREFIX + "/online/{tv_id}/remote/{remote_id}/read")
+    async def remote_read(tv_id: UUID, remote_id: UUID, actor: Actor):
+        runtime.auth_quota.consume(APP, [(("tv-remote-read", actor.session_id), 180)])
+        return await asyncio.to_thread(read_remote, tv_id, remote_id, actor)
