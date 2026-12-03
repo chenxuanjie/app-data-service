@@ -82,3 +82,15 @@ streams:
     auto_subscribe: true
     query: SELECT * FROM board_game_agent.public_changes WHERE auth.parameter('app_id')='board_game_agent'
       AND auth.parameter('sync_scope')='public'
+  xy_car_private_assistant_conversations:
+    auto_subscribe: true
+    query: SELECT assistant_conversations.* FROM xy_car_app.assistant_conversations
+      WHERE auth.parameter('sync_scope') IS NULL AND deleted_at IS NULL AND dataset_id
+      IN (SELECT id FROM core.datasets WHERE app_id=auth.parameter('app_id') AND app_id='xy_car_app'
+      AND id IN (SELECT dataset_id FROM core.dataset_members WHERE user_id=auth.user_id()))
+  xy_car_private_assistant_messages:
+    auto_subscribe: true
+    query: SELECT assistant_messages.* FROM xy_car_app.assistant_messages WHERE auth.parameter('sync_scope')
+      IS NULL AND deleted_at IS NULL AND dataset_id IN (SELECT id FROM core.datasets
+      WHERE app_id=auth.parameter('app_id') AND app_id='xy_car_app' AND id IN (SELECT
+      dataset_id FROM core.dataset_members WHERE user_id=auth.user_id()))

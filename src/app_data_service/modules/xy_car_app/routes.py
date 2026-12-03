@@ -6,12 +6,20 @@ from urllib.parse import urlsplit
 import sqlalchemy as sa
 from fastapi import HTTPException, Query
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    ValidationError,
+    model_validator,
+)
 from sqlalchemy.dialects.postgresql import JSONB, insert
 
 from app_data_service.dependencies import Actor, application_router
 from app_data_service.store import user_transaction
 
+from . import assistant_sync
 from .assistant import install as install_assistant
 
 PREFIX = "/v1/apps/xy_car_app/station"
@@ -132,6 +140,14 @@ def private_json(payload):
 def build_router(runtime):
     router = application_router("xy_car_app")
     install_assistant(router)
+
+    @router.post("/v1/apps/xy_car_app/sync/upload")
+    def assistant_upload(body: assistant_sync.Upload, actor: Actor):
+        try:
+            with user_transaction(runtime.engine, actor.user_id, app_id=actor.app_id) as c:
+                return assistant_sync.upload(c, actor.user_id, body)
+        except ValidationError as error:
+            raise HTTPException(422, "assistant_payload_invalid") from error
 
     @router.get(PREFIX + "/device")
     def read_device(actor: Actor):

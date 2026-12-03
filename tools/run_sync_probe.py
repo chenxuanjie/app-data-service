@@ -34,6 +34,7 @@ from app_data_service.models import App, Dataset, DatasetMember, User
 from app_data_service.modules.registry import installed_applications
 from app_data_service.modules.zheri.entities import canonical_record, database_values
 from app_data_service.modules.zheri.models import Asset, Expense, ExpenseCategory
+from app_data_service.registration import register_application
 
 ROOT = Path(__file__).resolve().parents[1]
 NOTE_SENTINEL = "10000000-0000-4000-8000-000000000001"
@@ -242,6 +243,11 @@ def run() -> None:
         type=Path,
         help="Run the board game's actual Flutter PowerSync store tests",
     )
+    parser.add_argument(
+        "--assistant-flutter",
+        type=Path,
+        help="Run the foundation assistant against the actual local sync stack",
+    )
     args = parser.parse_args()
     with docker_runtime(args.docker):
         probe(args)
@@ -343,7 +349,13 @@ def probe(args):
                         user,
                         API_AUDIENCE,
                         seconds=900,
-                        app_id="board_game_agent" if args.board_flutter else "zheri",
+                        app_id=(
+                            "xy_car_app"
+                            if args.assistant_flutter
+                            else "board_game_agent"
+                            if args.board_flutter
+                            else "zheri"
+                        ),
                     )
                     for user in ["alice", "bob"]
                 },
@@ -376,6 +388,7 @@ def probe(args):
         source = make_engine(source_urls["migrator"])
         engines.append(source)
         with source.begin() as c:
+            register_application(c, registry.get("xy_car_app"))
             c.execute(sa.insert(App).values(id="other", name="other", schema_name="other"))
             c.execute(
                 sa.insert(User), [{"id": user, "display_name": user} for user in ["alice", "bob"]]
@@ -393,6 +406,27 @@ def probe(args):
                 [{"dataset_id": user + "-data", "user_id": user} for user in ["alice", "bob"]]
                 + [{"dataset_id": "other-data", "user_id": "alice"}],
             )
+            if args.assistant_flutter:
+                c.execute(
+                    sa.insert(Dataset),
+                    [
+                        {
+                            "id": "assistant-" + user,
+                            "owner_id": user,
+                            "app_id": "xy_car_app",
+                            "name": user,
+                            "kind": "personal",
+                        }
+                        for user in ["alice", "bob"]
+                    ],
+                )
+                c.execute(
+                    sa.insert(DatasetMember),
+                    [
+                        {"dataset_id": "assistant-" + user, "user_id": user}
+                        for user in ["alice", "bob"]
+                    ],
+                )
             if args.board_flutter:
                 c.execute(
                     sa.insert(Dataset),
@@ -496,7 +530,7 @@ def probe(args):
             "APP_DATA_ISSUER": authority.issuer,
             "APP_DATA_SYNC_ENDPOINT": "http://127.0.0.1:18290",
         }
-        if args.board_flutter:
+        if args.board_flutter or args.assistant_flutter:
             environment.update(
                 APP_DATA_SYNC_ENDPOINT="http://127.0.0.1:18280/powersync",
                 APP_DATA_POWERSYNC_UPSTREAM="http://127.0.0.1:18290",
@@ -546,6 +580,38 @@ def probe(args):
             summary = check_application_streams(authority, source)
             print(json.dumps(summary), flush=True)
             (directory / "result.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+            return
+        if args.assistant_flutter:
+            example = ROOT.parent / "app-foundation/examples/board_game_update"
+            result = subprocess.run(
+                [
+                    str(args.assistant_flutter),
+                    "test",
+                    "test/probes/assistant_live_probe.dart",
+                    "--reporter",
+                    "expanded",
+                    "--dart-define=ASSISTANT_PROBE_CONFIG=" + str(dart_config),
+                ],
+                cwd=example,
+                timeout=240,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            (directory / "assistant.log").write_text(
+                result.stdout + result.stderr, encoding="utf-8"
+            )
+            if result.returncode:
+                raise RuntimeError("Assistant live probe failed; inspect the ignored assistant.log")
+            print(
+                "Assistant actual SDK: offline convergence, chat restoration, "
+                "deletion and account isolation passed",
+                flush=True,
+            )
+            (directory / "result.json").write_text(
+                json.dumps({"assistant_sdk_passed": True}), encoding="utf-8"
+            )
             return
         if args.board_flutter:
             board = ROOT.parent.parent / "board-game-agent"

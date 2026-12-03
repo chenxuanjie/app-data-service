@@ -42,7 +42,9 @@ def loomex_base_url():
     return base
 
 
-def install_model_discovery(router, path, *, allowed_models=None, default_model=None):
+def install_model_discovery(
+    router, path, *, allowed_models=None, default_model=None, generation_options=None
+):
     key = os.environ.get("APP_DATA_BOARD_LOOMEX_API_KEY", "").strip()
     base = loomex_base_url()
     capacity = asyncio.Semaphore(8)
@@ -112,4 +114,6 @@ def install_model_discovery(router, path, *, allowed_models=None, default_model=
         result = {"object": "list", "data": models}
         if default_model is not None:
             result["default_model"] = default_model
+        if generation_options is not None:
+            result["generation_options"] = generation_options
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
