@@ -8,7 +8,8 @@ import pytest
 from test_sessions import authenticated as authenticated
 from test_xy_car_station_data import sign_in
 
-from app_data_service.modules.board_game_agent import loomex
+from app_data_service.ai import provider as loomex
+from app_data_service.ai import runtime as assistant_runtime
 from app_data_service.modules.xy_car_app import assistant
 
 RUN = {
@@ -54,6 +55,7 @@ def test_assistant_streams_from_default_provider_for_xy_account(
         payload = json.loads(model_request.content)
         assert payload["model"] == (selected_model or assistant.DEFAULT_MODEL)
         assert payload["store"] is False and payload["stream"] is True
+        assert payload["max_output_tokens"] == 4096
         assert payload.get("reasoning") == expected_reasoning
         assert payload["service_tier"] == expected_tier
         assert "tools" not in payload
@@ -77,7 +79,7 @@ def test_assistant_streams_from_default_provider_for_xy_account(
         Timeout=httpx.Timeout,
         HTTPError=httpx.HTTPError,
     )
-    monkeypatch.setattr(assistant, "httpx", transport)
+    monkeypatch.setattr(assistant_runtime, "httpx", transport)
     monkeypatch.setattr(loomex, "httpx", transport)
     assert (
         client.post(assistant.PATH, headers={"X-App-ID": "xy_car_app"}, json=RUN).status_code == 401

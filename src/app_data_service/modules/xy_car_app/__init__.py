@@ -2,7 +2,7 @@
 
 from app_data_service.applications import ApplicationDefinition
 
-from .assistant_sync import TABLES
+from .assistant_sync import TABLES, history
 from .routes import build_router
 
 definition = ApplicationDefinition(
@@ -18,16 +18,6 @@ definition = ApplicationDefinition(
         "entities": list(TABLES),
     },
     router_factory=build_router,
-    replication_tables=tuple(f"xy_car_app.{table}" for table in TABLES),
-    sync_streams={
-        f"xy_car_private_{table}": {
-            "auto_subscribe": True,
-            "query": f"SELECT {table}.* FROM xy_car_app.{table} "
-            "WHERE auth.parameter('sync_scope') IS NULL AND deleted_at IS NULL "
-            "AND dataset_id IN (SELECT id FROM core.datasets "
-            "WHERE app_id=auth.parameter('app_id') AND app_id='xy_car_app' "
-            "AND id IN (SELECT dataset_id FROM core.dataset_members WHERE user_id=auth.user_id()))",
-        }
-        for table in TABLES
-    },
+    replication_tables=history.replication_tables,
+    sync_streams=history.sync_streams,
 )

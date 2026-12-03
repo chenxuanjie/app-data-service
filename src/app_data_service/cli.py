@@ -79,9 +79,11 @@ def main() -> None:
         "register-applications", help="Register installed modules after schema migrations"
     )
     commands.add_parser("check")
+    from .ai.cli import register_commands as register_ai_commands
     from .modules.registry import installed_applications
 
     registry = installed_applications()
+    register_ai_commands(commands)
     for definition in registry.definitions:
         if definition.cli_factory:
             definition.cli_factory(commands)

@@ -11,7 +11,6 @@ from pydantic import (
     ConfigDict,
     Field,
     StringConstraints,
-    ValidationError,
     model_validator,
 )
 from sqlalchemy.dialects.postgresql import JSONB, insert
@@ -20,7 +19,7 @@ from app_data_service.dependencies import Actor, application_router
 from app_data_service.store import user_transaction
 
 from . import assistant_sync
-from .assistant import install as install_assistant
+from .assistant import service as assistant_service
 
 PREFIX = "/v1/apps/xy_car_app/station"
 PAGE_SIZE = 50
@@ -138,16 +137,11 @@ def private_json(payload):
 
 
 def build_router(runtime):
-    router = application_router("xy_car_app")
-    install_assistant(router)
+    agent = assistant_service()
+    router = application_router("xy_car_app", lifespan=agent.lifespan)
+    agent.install(router, "/v1/apps/xy_car_app/ai/agent")
 
-    @router.post("/v1/apps/xy_car_app/sync/upload")
-    def assistant_upload(body: assistant_sync.Upload, actor: Actor):
-        try:
-            with user_transaction(runtime.engine, actor.user_id, app_id=actor.app_id) as c:
-                return assistant_sync.upload(c, actor.user_id, body)
-        except ValidationError as error:
-            raise HTTPException(422, "assistant_payload_invalid") from error
+    assistant_sync.history.install(router, runtime)
 
     @router.get(PREFIX + "/device")
     def read_device(actor: Actor):

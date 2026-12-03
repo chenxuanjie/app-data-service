@@ -10,11 +10,10 @@ from binascii import Error as InvalidBase64
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from dataclasses import dataclass, field
 from time import monotonic, time
-from typing import Annotated, Literal
+from typing import Literal
 
 import anyio
 import httpx
-import jwt
 from ag_ui.core import (
     AssistantMessage,
     RunAgentInput,
@@ -28,7 +27,7 @@ from ag_ui.core import (
 )
 from ag_ui.encoder import EventEncoder
 from ag_ui_langgraph import LangGraphAgent
-from fastapi import Depends, HTTPException, Request, Response
+from fastapi import HTTPException, Response
 from langgraph.checkpoint.memory import InMemorySaver
 from langsmith import tracing_context
 from psycopg import Error as PostgresError
@@ -36,8 +35,10 @@ from psycopg_pool import PoolTimeout
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.responses import StreamingResponse
 
-from app_data_service.dependencies import Actor, Application, Credential, RequestScope, identity
-from app_data_service.sessions import REFRESH_AUDIENCE, REFRESH_LIFETIME
+from app_data_service.ai.provider import provider_key
+from app_data_service.ai.transport import AgentActor, AgentStream
+from app_data_service.ai.transport import agent_identity as _agent_identity  # noqa: F401
+from app_data_service.dependencies import Actor
 
 from .agent_checkpoint import PostgresThreads
 from .agent_runtime import (
@@ -87,28 +88,6 @@ class AgentInput(RunAgentInput):
 
 
 NAVIGATION_STATUSES = ("opened", "already_open", "unavailable")
-
-
-def _agent_identity(request: Request, credentials: Credential, app_id: Application):
-    if credentials is not None:
-        return identity(request, credentials, app_id)
-    runtime = request.app.state.runtime
-    browser = runtime.browsers.get(app_id)
-    if browser is None or browser.cookie not in request.cookies:
-        return identity(request, None, app_id)
-    identifier = browser.check(request)
-    try:
-        refresh = browser.refresh_token(identifier)
-        claims = runtime.authority.claims(
-            refresh, audience=REFRESH_AUDIENCE, maximum_age=REFRESH_LIFETIME, app_id=app_id
-        )
-        runtime.sessions.session(claims["sub"], claims["session_id"], app_id, refresh=refresh)
-    except jwt.InvalidTokenError as error:
-        raise HTTPException(401, "session_rejected") from error
-    return RequestScope(claims["sub"], app_id, claims["session_id"])
-
-
-AgentActor = Annotated[RequestScope, Depends(_agent_identity)]
 
 
 @dataclass
@@ -254,48 +233,6 @@ def _validate_result(entry, name):
     raise HTTPException(422, "invalid_client_tool_result")
 
 
-class AgentStream(StreamingResponse):
-    """Stop the producer on either ASGI disconnect or an authenticated stop."""
-
-    def __init__(self, content, stop, model_stop, release):
-        super().__init__(
-            content,
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
-        )
-        self.stop = stop
-        self.model_stop = model_stop
-        self.release = release
-
-    async def __call__(self, scope, receive, send):
-        try:
-            async with anyio.create_task_group() as tasks:
-                finished = False
-
-                async def watch(wait):
-                    await wait()
-                    if not finished:
-                        self.stop.set()
-                        self.model_stop.set()
-                        tasks.cancel_scope.cancel()
-
-                tasks.start_soon(watch, self.stop.wait)
-                tasks.start_soon(watch, lambda: self.listen_for_disconnect(receive))
-                try:
-                    await self.stream_response(send)
-                except OSError:
-                    pass  # The peer may disappear between a send and http.disconnect.
-                finally:
-                    finished = True
-                    tasks.cancel_scope.cancel()
-        finally:
-            with anyio.CancelScope(shield=True):
-                try:
-                    await self.body_iterator.aclose()
-                finally:
-                    await self.release()
-
-
 class BoardGraphAdapter(LangGraphAgent):
     async def prepare_stream(self, input, agent_state, config):
         prepared = await super().prepare_stream(input, agent_state, config)
@@ -334,8 +271,10 @@ class AgentService:
     @asynccontextmanager
     async def lifespan(self, _app):
         async with AsyncExitStack() as resources:
-            if os.environ.get("APP_DATA_BOARD_LOOMEX_API_KEY", "").strip():
-                dsn = os.environ.get("APP_DATA_BOARD_AGENT_CHECKPOINT_DSN")
+            if provider_key():
+                dsn = os.environ.get("APP_DATA_AI_CHECKPOINT_DSN") or os.environ.get(
+                    "APP_DATA_BOARD_AGENT_CHECKPOINT_DSN"
+                )
                 try:
                     if dsn:
                         self.storage = await resources.enter_async_context(

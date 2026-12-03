@@ -20,6 +20,7 @@ XY-CAR 车辆发现由现有 API 进程提供。车辆通过 `/v1/agent/ws` 报�
 - [架构与目录](docs/architecture.md)
 - [应用/API/部署契约](docs/application-scope.md)
 - [接入新应用](docs/adding-an-application.md)
+- [接入公共 AI 助手](docs/shared-ai-assistant.md)
 - [本地验证范围](docs/validation.md)
 
 此前版本新增[账号文件与更新 API](docs/account-files.md)及[同源浏览器会话](docs/browser-sessions.md)，尚未部署本轮源码。
