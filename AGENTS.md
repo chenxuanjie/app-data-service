@@ -15,6 +15,9 @@
 
 ## 正式 Docker 交付
 
+- 群晖 `postgresql-database` 项目的本地 Compose 维护规则见 [群晖 Compose 约定](deploy/synology/AGENTS.md)。
+- 群晖开发和交付固定维护两份 Compose：`.local/nas/postgresql-database.base.compose.yml` 对应 `postgresql-database`（PostgreSQL、PowerSync）；`.local/nas/postgresql-database.api.compose.yml` 对应 `postgresql-database-api`（FastAPI）。在这两份文件就地更新，保持既有项目、卷、网络与凭据；原合并 Compose 仅供核对和回退。
+- API 代码更新沿用 API Compose 和 `:nas` 镜像渠道；新增或调整同步表/规则时，必须同时更新基础 Compose 中 PowerSync 的 `POWERSYNC_CONFIG_B64`，验证后仅重建对应服务。数据库迁移先于依赖新表的同步规则生效，不能把更新 API 镜像视为自动更新 PowerSync 规则；镜像版本未变化时不升级 PostgreSQL/PowerSync 镜像。
 - GHCR 只发布 `ghcr.io/chenxuanjie/app-data-service:nas`。发布使用 `publish-nas` 或 `api-nas-v<版本>`，用镜像摘要与 Git 提交追溯，详见 [GHCR 交付约定](docs/ghcr.md)。
 
 - 按 [提交后构建与交付](C:/Users/win10/.codex/skills/flutter-release-publisher/references/committed-delivery.md) 执行 source gate：先确定版本并提交业务代码、迁移、同步规则、公开配置模板与构建脚本，再从干净工作区构建并验证。
