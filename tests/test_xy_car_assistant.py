@@ -59,7 +59,9 @@ def test_assistant_streams_from_default_provider_for_xy_account(
         assert payload.get("reasoning") == expected_reasoning
         assert payload["service_tier"] == expected_tier
         assert "tools" not in payload
-        assert "disconnected" in payload["input"][-1]["content"]
+        assert payload["input"][-1]["content"] == RUN["messages"][-1]["content"]
+        assert "general AI assistant" in payload["instructions"]
+        assert "Diagnostic topic" not in payload["instructions"]
         assert "private-fixture" not in payload["input"][-1]["content"]
         calls.append(payload)
         events = [

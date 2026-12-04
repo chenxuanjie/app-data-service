@@ -4,7 +4,7 @@
 复用 provider、运行管理、流式连接、checkpoint 和历史同步。业务工具和权限仍由应用定义。
 
 桌游助手的 LangGraph 编排保留，已改用相同的 provider、流式连接清理、checkpoint 存储及
-幂等回执；XY-CAR 使用公共 `AssistantService`，只保留诊断上下文与提示词适配。
+幂等回执；XY-CAR 使用公共 `AssistantService` 提供普通聊天，不附加诊断快照或业务工具。
 
 ## 最小接入
 
