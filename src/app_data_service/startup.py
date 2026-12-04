@@ -11,6 +11,26 @@ STARTUP_WAIT_SECONDS = 60
 RETRY_SECONDS = 2
 
 
+def transient_connection_error(error):
+    original = getattr(error, "orig", None)
+    code = getattr(original, "sqlstate", None)
+    if code is not None:
+        return code.startswith("08") or code in {"57P01", "57P02", "57P03"}
+    # libpq can reject authentication before exposing a SQLSTATE. The message
+    # stays local, while diagnostics contain only exception types and codes.
+    message = str(original).lower()
+    permanent = (
+        "password authentication failed",
+        "no password supplied",
+        "no pg_hba.conf entry",
+        "does not exist",
+        "invalid connection option",
+        "invalid dsn",
+        "invalid sslmode",
+    )
+    return not any(reason in message for reason in permanent)
+
+
 def wait_for_database(check, *, timeout=STARTUP_WAIT_SECONDS):
     deadline = time.monotonic() + timeout
     while True:
@@ -18,9 +38,8 @@ def wait_for_database(check, *, timeout=STARTUP_WAIT_SECONDS):
             return check()
         except (DBAPIError, PoolTimeout) as error:
             code = getattr(getattr(error, "orig", None), "sqlstate", None)
-            transient = code is None or code.startswith("08") or code in {"57P01", "57P02", "57P03"}
             remaining = deadline - time.monotonic()
-            if not transient or remaining <= 0:
+            if not transient_connection_error(error) or remaining <= 0:
                 raise
             logger.warning("database_startup_wait error=%s sqlstate=%s", type(error).__name__, code)
             time.sleep(min(RETRY_SECONDS, remaining))

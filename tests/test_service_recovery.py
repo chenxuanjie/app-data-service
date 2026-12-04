@@ -28,6 +28,10 @@ def test_database_wait_retries_connection_failure_but_rejects_bad_credentials(mo
     with pytest.raises(OperationalError) as caught:
         startup.wait_for_database(lambda: (_ for _ in ()).throw(failure))
     assert caught.value is failure
+    failure = OperationalError(None, None, OSError("password authentication failed for fixture"))
+    with pytest.raises(OperationalError) as caught:
+        startup.wait_for_database(lambda: (_ for _ in ()).throw(failure))
+    assert caught.value is failure
     with pytest.raises(OperationalError):
         startup.wait_for_database(
             lambda: (_ for _ in ()).throw(OperationalError(None, None, OSError())), timeout=0
