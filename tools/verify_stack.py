@@ -428,7 +428,56 @@ def verify(args):
                 assert saved.strip() == "1"
                 report["publicRelease"]["sqlPublication"] = True
                 stage = "public_release_restart_persistence"
-                subprocess.run([*compose, "restart", "api"], check=True, timeout=60)
+                previous = subprocess.check_output(
+                    [*compose, "ps", "--quiet", "api"], text=True, timeout=15
+                ).strip()
+                since = str(int(time.time()))
+                subprocess.run([*compose, "stop", "--timeout", "30", "api"], check=True, timeout=60)
+                subprocess.run([*compose, "rm", "--force", "api"], check=True, timeout=30)
+                subprocess.run(
+                    [
+                        *compose,
+                        "up",
+                        "-d",
+                        "--no-deps",
+                        "--pull",
+                        "never",
+                        "--wait",
+                        "--wait-timeout",
+                        "180",
+                        "api",
+                    ],
+                    check=True,
+                    timeout=240,
+                )
+                current = subprocess.check_output(
+                    [*compose, "ps", "--quiet", "api"], text=True, timeout=15
+                ).strip()
+                assert previous and current and previous != current
+                name = subprocess.check_output(
+                    [*docker, "inspect", "--format", "{{.Name}}", current], text=True, timeout=15
+                ).strip()
+                assert name == "/" + directory.name + "-api-1"
+                events = subprocess.check_output(
+                    [
+                        *docker,
+                        "events",
+                        "--since",
+                        since,
+                        "--until",
+                        str(int(time.time()) + 1),
+                        "--filter",
+                        "container=" + current,
+                        "--filter",
+                        "event=rename",
+                        "--format",
+                        "{{.Action}}",
+                    ],
+                    text=True,
+                    timeout=15,
+                ).strip()
+                assert not events, "API replacement unexpectedly renamed the container"
+                report["api_replacement_without_rename"] = True
                 deadline = time.monotonic() + 45
                 while True:
                     try:

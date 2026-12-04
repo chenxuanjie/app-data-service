@@ -28,5 +28,7 @@ else
     echo "Migration failed with exit code $result. Log saved in $log_file" >&2
     exit "$result"
 fi
+compose stop --timeout 30 api
+compose rm --force api
 compose up -d --no-deps --pull never --wait --wait-timeout 180 api
 echo 'API deployment completed. The migration container has been removed.'

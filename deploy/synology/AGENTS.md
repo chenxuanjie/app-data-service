@@ -14,4 +14,4 @@
 3. 将基础 Compose 应用到原 `postgresql-database` 项目。保留原项目目录和数据库挂载，确认 PostgreSQL 健康。另建 `postgresql-database-api` 项目，选用单独的项目目录并导入 API Compose。API 加入原 `postgresql-database_default` 网络并挂载原数据卷。原网络中的 `postgres`、`powersync` 和 `api` 服务名继续可用。
 4. 用配套 deploy-api.sh 执行并删除一次性迁移容器，等待 API 健康检查通过，检查 PowerSync 健康状态和客户端同步。仅在新环境首装时按 PostgreSQL、API、PowerSync 的顺序启动，API 需要预先存在的两个数据卷。
 
-之后更新 API 时，把 deploy-api.sh 放到 API Compose 旁并执行 sh deploy-api.sh。脚本先拉取 api/migrate 同版本镜像，通过 docker compose run --rm -T --no-deps migrate 完成迁移与登记，成功后更新 api。迁移容器结束后删除，日志和失败退出码由脚本保留。API 环境不包含迁移凭据。同步规则变化时，另行更新基础 Compose 并按服务范围应用 PowerSync 配置；不重建 PostgreSQL。需回退项目布局时，先停止并移除新项目的 API 容器，再把保存的原 YAML 应用回原项目，继续使用原数据卷。数据库迁移的回退按数据库备份方案处理。
+之后更新 API 时，把 deploy-api.sh 放到 API Compose 旁并执行 sh deploy-api.sh。脚本先拉取 api/migrate 同版本镜像，通过 docker compose run --rm -T --no-deps migrate 完成迁移与登记，成功后先 stop api、rm api，再 up api，以正式名称创建新容器，保留数据卷。迁移容器结束后删除，日志和失败退出码由脚本保留。API 环境不包含迁移凭据。同步规则变化时，另行更新基础 Compose 并按服务范围应用 PowerSync 配置；不重建 PostgreSQL。需回退项目布局时，先停止并移除新项目的 API 容器，再把保存的原 YAML 应用回原项目，继续使用原数据卷。数据库迁移的回退按数据库备份方案处理。
