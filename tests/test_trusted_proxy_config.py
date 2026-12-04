@@ -18,7 +18,7 @@ def test_stack_keeps_uvicorn_header_rewriting_off_and_requires_explicit_proxy_tr
     args = ("/volume1/test/data", "https://api.test", "https://dsm.test:5001")
     service = renderer.stack(*args)["services"]["api"]
     assert service["environment"]["APP_DATA_TRUSTED_PROXIES"] == ""
-    assert "--no-proxy-headers" in service["command"][-1]
+    assert service["command"] == ["app-data", "serve"]
     service = renderer.stack(*args, trusted_proxies=["10.0.0.2", "2001:db8::2"])["services"]["api"]
     assert service["environment"]["APP_DATA_TRUSTED_PROXIES"] == "10.0.0.2/32,2001:db8::2/128"
     with pytest.raises(ValueError):

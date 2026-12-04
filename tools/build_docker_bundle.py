@@ -21,6 +21,7 @@ from uuid import uuid4
 
 import yaml
 from archive_cache import cached_dependency
+from configure_migrations import configure_migrations
 from configure_public_releases import validate_delivery as validate_release_delivery
 from docker_runtime import docker_runtime
 from image_archives import validate_archive as validate_archive
@@ -161,6 +162,7 @@ def build(args, log=None):
         raise ValueError("Deployment must be self-contained")
     validate_api_configuration(configuration)
     validate_release_delivery(configuration)
+    configure_migrations(configuration)
 
     run([*docker, "info", "--format", "{{.OSType}}"], timeout=120)
     run([*docker, "buildx", "version"], timeout=120)

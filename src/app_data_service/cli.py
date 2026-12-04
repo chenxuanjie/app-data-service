@@ -3,6 +3,8 @@
 import argparse
 import json
 import os
+import sys
+from functools import partial
 from pathlib import Path
 
 from alembic import command
@@ -57,9 +59,41 @@ def initialize_database(url):
                     for definition in installed_applications().definitions:
                         register_application(connection, definition)
             finally:
-                connection.exec_driver_sql("SELECT pg_advisory_unlock(1834910329)")
+                if not connection.invalidated:
+                    connection.exec_driver_sql("SELECT pg_advisory_unlock(1834910329)")
     finally:
         engine.dispose()
+
+
+def serve():
+    """Migrate, discard the migration credential, then replace PID 1 with Uvicorn."""
+    url = os.environ.pop("APP_DATA_MIGRATION_URL", None)
+    if not url:
+        raise ValueError("APP_DATA_MIGRATION_URL is required for app-data serve")
+    wait_for_database(partial(initialize_database, url), timeout=None)
+    del url
+    os.execvp(
+        sys.executable,
+        [
+            sys.executable,
+            "-m",
+            "uvicorn",
+            "app_data_service.api:from_environment",
+            "--factory",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "8000",
+            "--workers",
+            "1",
+            "--ws",
+            "websockets-sansio",
+            "--ws-max-size",
+            "16384",
+            "--no-access-log",
+            "--no-proxy-headers",
+        ],
+    )
 
 
 def inspect_database(url: str, *, applications=None) -> dict:
@@ -103,6 +137,9 @@ def main() -> None:
     commands.add_parser("migrate")
     commands.add_parser("initialize", help="Wait for PostgreSQL, migrate and register applications")
     commands.add_parser(
+        "serve", help="Migrate and start the API in the same container"
+    ).set_defaults(needs_database=False)
+    commands.add_parser(
         "register-applications", help="Register installed modules after schema migrations"
     )
     commands.add_parser("check")
@@ -125,6 +162,9 @@ def main() -> None:
             )
         if hasattr(args, "handler"):
             output = args.handler(args, urls)
+        elif args.command == "serve":
+            serve()
+            return
         elif args.command == "initialize":
             initialize_database(urls["migrator"])
             output = {"initialized": True}

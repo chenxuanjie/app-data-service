@@ -23,19 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def api_start_command():
-    return [
-        "python",
-        "-m",
-        "uvicorn",
-        "app_data_service.api:from_environment",
-        "--factory",
-        "--host",
-        "0.0.0.0",
-        "--port",
-        "8000",
-        "--no-access-log",
-        "--no-proxy-headers",
-    ]
+    return ["app-data", "serve"]
 
 
 def stack(

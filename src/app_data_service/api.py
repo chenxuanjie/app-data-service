@@ -57,6 +57,7 @@ def create_app(
     applications: ApplicationRegistry | None = None,
     application_settings: dict | None = None,
     trusted_proxies: tuple[str, ...] = (),
+    database_wait_seconds: float | None = 60,
 ) -> FastAPI:
     trusted_proxy_networks(trusted_proxies)
     endpoint = urlsplit(sync_endpoint)
@@ -72,7 +73,7 @@ def create_app(
     applications = applications or (sessions.applications if sessions else installed_applications())
     if sessions and sessions.applications is not applications:
         raise ValueError("Authentication and API must use the same installed registry")
-    wait_for_database(lambda: applications.validate_database(engine))
+    wait_for_database(lambda: applications.validate_database(engine), timeout=database_wait_seconds)
     settings = applications.validate_settings(application_settings or {})
 
     @asynccontextmanager
@@ -223,6 +224,7 @@ def from_environment() -> FastAPI:
         dispose_engine=True,
         sessions=sessions,
         applications=applications,
+        database_wait_seconds=None,
         application_settings=applications.settings_from_environment(os.environ),
         proxy_upstream=os.environ.get("APP_DATA_POWERSYNC_UPSTREAM"),
         allowed_origins=[

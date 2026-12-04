@@ -19,7 +19,8 @@ def test_container_validation_uses_current_application_contract(monkeypatch):
     assert settings["zheri"]["browser_origin"] != settings["board_game_agent"]["browser_origin"]
     assert "APP_DATA_BROWSER_ORIGIN" not in api["environment"]
     assert "APP_DATA_UPDATES_ROOT" not in api["environment"]
-    assert configuration["services"]["migrate"]["command"] == ["app-data", "initialize"]
+    assert "migrate" not in configuration["services"]
+    assert api["command"] == ["app-data", "serve"]
     bundler = importlib.import_module("build_docker_bundle")
     bundler.validate_api_configuration(configuration)
     bundler.validate_release_delivery(configuration)
@@ -61,7 +62,6 @@ def test_ghcr_compose_requires_verified_identity_and_preserves_existing_data(mon
     assert result["services"]["api"]["pull_policy"] == "always"
     result["services"]["api"]["image"] = "local-fixture"
     result["services"]["api"].pop("pull_policy")
-    result["services"]["migrate"] = before["services"]["migrate"]
     assert result == before
     with pytest.raises(ValueError, match="not passed"):
         renderer.render(copy.deepcopy(before), image, revision, inspection, {})

@@ -32,17 +32,19 @@ def transient_connection_error(error):
 
 
 def wait_for_database(check, *, timeout=STARTUP_WAIT_SECONDS):
-    deadline = time.monotonic() + timeout
+    # A long-running service may keep retrying; each connection/query still has
+    # its own bounded timeout. Maintenance commands retain the default budget.
+    deadline = None if timeout is None else time.monotonic() + timeout
     while True:
         try:
             return check()
         except (DBAPIError, PoolTimeout) as error:
             code = getattr(getattr(error, "orig", None), "sqlstate", None)
-            remaining = deadline - time.monotonic()
-            if not transient_connection_error(error) or remaining <= 0:
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if not transient_connection_error(error) or (remaining is not None and remaining <= 0):
                 raise
             logger.warning("database_startup_wait error=%s sqlstate=%s", type(error).__name__, code)
-            time.sleep(min(RETRY_SECONDS, remaining))
+            time.sleep(RETRY_SECONDS if remaining is None else min(RETRY_SECONDS, remaining))
 
 
 def check_connection(engine):

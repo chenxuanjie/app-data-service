@@ -8,6 +8,29 @@ import yaml
 from sqlalchemy.engine import make_url
 
 
+def test_return_to_single_container_preserves_credentials_and_removes_migration_dependency(
+    monkeypatch,
+):
+    from copy import deepcopy
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "tools"))
+    renderer = importlib.import_module("render_stack")
+    config = renderer.stack("/volume1/test/data", "https://api.test", "https://dsm.test:5001")
+    expected = deepcopy(config)
+    api = config["services"]["api"]
+    migration_url = api["environment"].pop("APP_DATA_MIGRATION_URL")
+    config["services"]["migrate"] = {
+        "image": api["image"],
+        "environment": {"APP_DATA_DATABASE_URL": migration_url},
+        "restart": "no",
+    }
+    api["depends_on"]["migrate"] = {"condition": "service_completed_successfully"}
+    renderer.configure_migrations(config)
+    assert config == expected
+    renderer.configure_migrations(config)
+    assert config == expected
+
+
 def test_public_application_mounts_are_explicit_readonly_and_never_create_host_directories(
     monkeypatch,
 ):
@@ -50,7 +73,7 @@ def test_published_library_keeps_three_services_without_startup_import(monkeypat
     config = renderer.stack("/volume1/test/data", "https://api.test", "https://dsm.test:5001")
     original = deepcopy(config)
     renderer.configure_board_library(config)
-    assert set(config["services"]) == {"api", "postgres", "powersync", "migrate"}
+    assert set(config["services"]) == {"api", "postgres", "powersync"}
     assert config["services"]["postgres"] == original["services"]["postgres"]
     assert config["services"]["powersync"] == original["services"]["powersync"]
     api = config["services"]["api"]
@@ -65,8 +88,8 @@ def test_published_library_keeps_three_services_without_startup_import(monkeypat
     startup = " ".join(api["command"])
     assert "board-auto-import-library" not in startup
     assert "APP_DATA_BOARD_LIBRARY_SOURCE" not in api["environment"]
-    assert config["services"]["migrate"]["command"] == ["app-data", "initialize"]
-    assert "APP_DATA_MIGRATION_URL" not in api["environment"]
+    assert api["command"] == ["app-data", "serve"]
+    assert "APP_DATA_MIGRATION_URL" in api["environment"]
     assert "cpus" not in api and "user" not in api
     first = deepcopy(config)
     renderer.configure_board_library(config)
@@ -133,7 +156,7 @@ def test_full_synology_stack_has_private_database_and_stable_identity(monkeypatc
         dsm_identity_origin="https://old-nas.example.test:5001",
         dsm_lan_ip="192.168.1.55",
     )
-    assert set(config["services"]) == {"postgres", "api", "powersync", "migrate"}
+    assert set(config["services"]) == {"postgres", "api", "powersync"}
     assert "${" not in yaml.safe_dump(config)
     for name, service in config["services"].items():
         assert "build" not in service and "env_file" not in service
@@ -149,14 +172,8 @@ def test_full_synology_stack_has_private_database_and_stable_identity(monkeypatc
     assert api["extra_hosts"] == ["nas.example.test:192.168.1.55"]
     assert make_url(api["environment"]["APP_DATA_DATABASE_URL"]).username == "app_runtime"
     assert api["depends_on"] == {"postgres": {"condition": "service_healthy"}}
-    assert (
-        make_url(config["services"]["migrate"]["environment"]["APP_DATA_DATABASE_URL"]).username
-        == "app_migrator"
-    )
-    assert api["command"][:3] == ["python", "-m", "uvicorn"]
-    startup = " ".join(api["command"])
-    assert "app-data migrate" not in startup
-    assert config["services"]["migrate"]["profiles"] == ["maintenance"]
+    assert make_url(api["environment"]["APP_DATA_MIGRATION_URL"]).username == "app_migrator"
+    assert api["command"] == ["app-data", "serve"]
     decoded = yaml.safe_load(
         base64.b64decode(config["services"]["powersync"]["environment"]["POWERSYNC_CONFIG_B64"])
     )
@@ -186,7 +203,7 @@ def test_optional_account_file_roots_and_browser_gateway_are_explicit(monkeypatc
         "updates": "/apps/zheri/updates",
         "resources": "/home/Apps/zheri",
     }
-    assert set(config["services"]) == {"api", "postgres", "powersync", "migrate"}
+    assert set(config["services"]) == {"api", "postgres", "powersync"}
 
 
 def test_rules_update_preserves_all_private_settings(monkeypatch):
