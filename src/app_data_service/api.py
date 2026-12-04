@@ -30,6 +30,7 @@ from .modules.xy_car_app.discovery import build_router as discovery_router
 from .platform_routes import build_router
 from .runtime import ServiceRuntime
 from .sessions import SessionManager
+from .startup import wait_for_database
 from .sync_gateway import install as install_sync_gateway
 
 
@@ -56,6 +57,7 @@ def create_app(
     applications: ApplicationRegistry | None = None,
     application_settings: dict | None = None,
     trusted_proxies: tuple[str, ...] = (),
+    database_wait_seconds: float | None = 60,
 ) -> FastAPI:
     trusted_proxy_networks(trusted_proxies)
     endpoint = urlsplit(sync_endpoint)
@@ -71,7 +73,7 @@ def create_app(
     applications = applications or (sessions.applications if sessions else installed_applications())
     if sessions and sessions.applications is not applications:
         raise ValueError("Authentication and API must use the same installed registry")
-    applications.validate_database(engine)
+    wait_for_database(lambda: applications.validate_database(engine), timeout=database_wait_seconds)
     settings = applications.validate_settings(application_settings or {})
 
     @asynccontextmanager
@@ -166,6 +168,27 @@ def create_app(
             connection.exec_driver_sql("SELECT 1")
         return {"status": "ok"}
 
+    @app.get("/health/details")
+    def health_details():
+        database = "ready"
+        try:
+            with engine.connect() as connection:
+                connection.exec_driver_sql("SELECT 1")
+        except (DBAPIError, PoolTimeout):
+            database = "unavailable"
+        components = {name: check() for name, check in runtime.health_checks.items()}
+        ready = database == "ready" and all(
+            item["status"] in {"ready", "disabled"} for item in components.values()
+        )
+        return JSONResponse(
+            {
+                "status": "ok" if ready else "degraded",
+                "database": database,
+                "components": components,
+            },
+            status_code=200 if ready else 503,
+        )
+
     @app.get("/.well-known/jwks.json")
     def jwks():
         return {"keys": [authority.jwk]}
@@ -201,6 +224,7 @@ def from_environment() -> FastAPI:
         dispose_engine=True,
         sessions=sessions,
         applications=applications,
+        database_wait_seconds=None,
         application_settings=applications.settings_from_environment(os.environ),
         proxy_upstream=os.environ.get("APP_DATA_POWERSYNC_UPSTREAM"),
         allowed_origins=[

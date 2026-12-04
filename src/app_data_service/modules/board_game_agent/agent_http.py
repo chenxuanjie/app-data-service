@@ -3,18 +3,18 @@
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 from base64 import b64decode
 from binascii import Error as InvalidBase64
-from contextlib import AsyncExitStack, aclosing, asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field
 from time import monotonic, time
-from typing import Annotated, Literal
+from typing import Literal
 
 import anyio
 import httpx
-import jwt
 from ag_ui.core import (
     AssistantMessage,
     RunAgentInput,
@@ -28,7 +28,7 @@ from ag_ui.core import (
 )
 from ag_ui.encoder import EventEncoder
 from ag_ui_langgraph import LangGraphAgent
-from fastapi import Depends, HTTPException, Request, Response
+from fastapi import HTTPException, Response
 from langgraph.checkpoint.memory import InMemorySaver
 from langsmith import tracing_context
 from psycopg import Error as PostgresError
@@ -36,8 +36,11 @@ from psycopg_pool import PoolTimeout
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.responses import StreamingResponse
 
-from app_data_service.dependencies import Actor, Application, Credential, RequestScope, identity
-from app_data_service.sessions import REFRESH_AUDIENCE, REFRESH_LIFETIME
+from app_data_service.ai.lifecycle import RecoveringService
+from app_data_service.ai.provider import provider_key
+from app_data_service.ai.transport import AgentActor, AgentStream
+from app_data_service.ai.transport import agent_identity as _agent_identity  # noqa: F401
+from app_data_service.dependencies import Actor
 
 from .agent_checkpoint import PostgresThreads
 from .agent_runtime import (
@@ -87,28 +90,6 @@ class AgentInput(RunAgentInput):
 
 
 NAVIGATION_STATUSES = ("opened", "already_open", "unavailable")
-
-
-def _agent_identity(request: Request, credentials: Credential, app_id: Application):
-    if credentials is not None:
-        return identity(request, credentials, app_id)
-    runtime = request.app.state.runtime
-    browser = runtime.browsers.get(app_id)
-    if browser is None or browser.cookie not in request.cookies:
-        return identity(request, None, app_id)
-    identifier = browser.check(request)
-    try:
-        refresh = browser.refresh_token(identifier)
-        claims = runtime.authority.claims(
-            refresh, audience=REFRESH_AUDIENCE, maximum_age=REFRESH_LIFETIME, app_id=app_id
-        )
-        runtime.sessions.session(claims["sub"], claims["session_id"], app_id, refresh=refresh)
-    except jwt.InvalidTokenError as error:
-        raise HTTPException(401, "session_rejected") from error
-    return RequestScope(claims["sub"], app_id, claims["session_id"])
-
-
-AgentActor = Annotated[RequestScope, Depends(_agent_identity)]
 
 
 @dataclass
@@ -167,7 +148,35 @@ class Thread:
 
     @classmethod
     def restore(cls, state):
-        return cls(**{**state, "runs": set(state["runs"]), "messages": set(state["messages"])})
+        if not isinstance(state, dict):
+            raise ValueError("agent_checkpoint_format")
+        for key in ("owner", "touched", "runs", "messages"):
+            if key not in state:
+                raise ValueError("agent_checkpoint_fields")
+        if (
+            not isinstance(state["owner"], str)
+            or type(state["touched"]) not in (int, float)
+            or not math.isfinite(state["touched"])
+            or not isinstance(state["runs"], list)
+            or not isinstance(state["messages"], list)
+            or any(not isinstance(item, str) for item in state["runs"] + state["messages"])
+        ):
+            raise ValueError("agent_checkpoint_fields")
+        try:
+            thread = cls(
+                **{**state, "runs": set(state["runs"]), "messages": set(state["messages"])}
+            )
+        except TypeError:
+            raise ValueError("agent_checkpoint_fields") from None
+        if (
+            not isinstance(thread.options, dict)
+            or type(thread.expires) not in (int, float)
+            or not math.isfinite(thread.expires)
+            or type(thread.resumes) is not int
+            or not isinstance(thread.evidence, list)
+        ):
+            raise ValueError("agent_checkpoint_fields")
+        return thread
 
 
 def _validate(body):
@@ -254,48 +263,6 @@ def _validate_result(entry, name):
     raise HTTPException(422, "invalid_client_tool_result")
 
 
-class AgentStream(StreamingResponse):
-    """Stop the producer on either ASGI disconnect or an authenticated stop."""
-
-    def __init__(self, content, stop, model_stop, release):
-        super().__init__(
-            content,
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
-        )
-        self.stop = stop
-        self.model_stop = model_stop
-        self.release = release
-
-    async def __call__(self, scope, receive, send):
-        try:
-            async with anyio.create_task_group() as tasks:
-                finished = False
-
-                async def watch(wait):
-                    await wait()
-                    if not finished:
-                        self.stop.set()
-                        self.model_stop.set()
-                        tasks.cancel_scope.cancel()
-
-                tasks.start_soon(watch, self.stop.wait)
-                tasks.start_soon(watch, lambda: self.listen_for_disconnect(receive))
-                try:
-                    await self.stream_response(send)
-                except OSError:
-                    pass  # The peer may disappear between a send and http.disconnect.
-                finally:
-                    finished = True
-                    tasks.cancel_scope.cancel()
-        finally:
-            with anyio.CancelScope(shield=True):
-                try:
-                    await self.body_iterator.aclose()
-                finally:
-                    await self.release()
-
-
 class BoardGraphAdapter(LangGraphAgent):
     async def prepare_stream(self, input, agent_state, config):
         prepared = await super().prepare_stream(input, agent_state, config)
@@ -330,70 +297,64 @@ class AgentService:
         self.threads = {}
         self.storage = None
         self.lock = asyncio.Lock()
+        self.lifecycle = RecoveringService(
+            "board_game_agent",
+            self._initialize,
+            self._cleanup_idle,
+            self._reset,
+            lambda: bool(provider_key()),
+        )
+
+    def _reset(self):
+        self.graph = None
+        self.storage = None
+        self.threads = {}
+        self.saver = InMemorySaver()
+
+    async def _initialize(self, resources):
+        dsn = os.environ.get("APP_DATA_AI_CHECKPOINT_DSN") or os.environ.get(
+            "APP_DATA_BOARD_AGENT_CHECKPOINT_DSN"
+        )
+        if dsn:
+            self.storage = await resources.enter_async_context(PostgresThreads.open(dsn))
+            self.saver = self.storage.saver
+            self.threads = {
+                key: Thread.restore(value) for key, value in (await self.storage.load()).items()
+            }
+            # A live SSE connection is process-owned. Any run
+            # without a committed terminal outcome is abandoned.
+            for key, thread in tuple(self.threads.items()):
+                if thread.active:
+                    await self._abandon(key, thread)
+                elif not thread.closed and not (
+                    thread.committed_checkpoint or thread.paused_checkpoint
+                ):
+                    saved = await self.saver.aget_tuple({"configurable": {"thread_id": key}})
+                    if saved:
+                        checkpoint = saved.config["configurable"]["checkpoint_id"]
+                        if thread.pending:
+                            thread.paused_checkpoint = checkpoint
+                        else:
+                            thread.committed_checkpoint = checkpoint
+            await self._prune(time())
+        client = await resources.enter_async_context(
+            httpx.AsyncClient(
+                trust_env=False,
+                follow_redirects=False,
+                timeout=httpx.Timeout(connect=8, read=45, write=15, pool=5),
+            )
+        )
+        self.graph = build_agent(
+            self.engine,
+            loomex_model(client),
+            checkpointer=self.saver,
+            client_tools=True,
+        )
 
     @asynccontextmanager
     async def lifespan(self, _app):
-        async with AsyncExitStack() as resources:
-            if os.environ.get("APP_DATA_BOARD_LOOMEX_API_KEY", "").strip():
-                dsn = os.environ.get("APP_DATA_BOARD_AGENT_CHECKPOINT_DSN")
-                try:
-                    if dsn:
-                        self.storage = await resources.enter_async_context(
-                            PostgresThreads.open(dsn)
-                        )
-                        self.saver = self.storage.saver
-                        self.threads = {
-                            key: Thread.restore(value)
-                            for key, value in (await self.storage.load()).items()
-                        }
-                        # A live SSE connection is process-owned. Any run
-                        # without a committed terminal outcome is abandoned.
-                        for key, thread in tuple(self.threads.items()):
-                            if thread.active:
-                                await self._abandon(key, thread)
-                            elif not thread.closed and not (
-                                thread.committed_checkpoint or thread.paused_checkpoint
-                            ):
-                                saved = await self.saver.aget_tuple(
-                                    {"configurable": {"thread_id": key}}
-                                )
-                                if saved:
-                                    checkpoint = saved.config["configurable"]["checkpoint_id"]
-                                    if thread.pending:
-                                        thread.paused_checkpoint = checkpoint
-                                    else:
-                                        thread.committed_checkpoint = checkpoint
-                        await self._prune(time())
-                    client = await resources.enter_async_context(
-                        httpx.AsyncClient(
-                            trust_env=False,
-                            follow_redirects=False,
-                            timeout=httpx.Timeout(connect=8, read=45, write=15, pool=5),
-                        )
-                    )
-                    self.graph = build_agent(
-                        self.engine,
-                        loomex_model(client),
-                        checkpointer=self.saver,
-                        client_tools=True,
-                    )
-                    task = asyncio.create_task(self._cleanup_idle())
-                    resources.push_async_callback(self._stop_task, task)
-                except (ValueError, PostgresError, PoolTimeout, OSError) as error:
-                    logger.error("board_agent startup_error=%s", type(error).__name__)
-                    await resources.aclose()
-            try:
-                yield
-            finally:
-                self.graph = None
-                self.storage = None
-                self.threads.clear()
-                self.saver = InMemorySaver()
-
-    @staticmethod
-    async def _stop_task(task):
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        async with self.lifecycle.lifespan():
+            yield
 
     async def _save(self, thread_id, thread):
         if self.storage is not None:
@@ -437,15 +398,10 @@ class AgentService:
         self.threads.pop(thread_id, None)
 
     async def _cleanup_idle(self):
-        while True:
-            await asyncio.sleep(60)
-            async with self.lock:
-                if self.storage and self.storage.connection.closed:
-                    continue
-                try:
-                    await self._prune(time())
-                except (PostgresError, PoolTimeout, OSError) as error:
-                    logger.warning("board_agent cleanup_error=%s", type(error).__name__)
+        async with self.lock:
+            if self.storage:
+                await self.storage.reconnect()
+            await self._prune(time())
 
     async def _prune(self, now):
         expired = [

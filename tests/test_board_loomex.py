@@ -7,8 +7,8 @@ import pytest
 from fastapi import APIRouter, FastAPI
 from http_helpers import serving, until
 
+from app_data_service.ai import provider as loomex
 from app_data_service.dependencies import RequestScope, identity
-from app_data_service.modules.board_game_agent import loomex
 
 CLIENT = httpx.AsyncClient
 AGENT_MODELS = "/v1/apps/board_game_agent/ai/agent/models"

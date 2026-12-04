@@ -66,6 +66,9 @@ def install(app, proxy_upstream):
                 "user-agent",
             }
         }
+        # httpx may negotiate zstd/brotli that the Dart SDK does not decode.
+        # Request identity and normalize any compressed response to plain bytes.
+        headers["Accept-Encoding"] = "identity"
         try:
             upstream = await client.send(
                 client.build_request(
@@ -78,7 +81,7 @@ def install(app, proxy_upstream):
                 stream=True,
             )
             return GatewayResponse(
-                upstream.aiter_raw(),
+                upstream.aiter_bytes(),
                 status_code=upstream.status_code,
                 headers={
                     "X-Accel-Buffering": "no",
@@ -86,7 +89,7 @@ def install(app, proxy_upstream):
                     **{
                         key: value
                         for key, value in upstream.headers.items()
-                        if key.lower() in {"content-type", "content-encoding"}
+                        if key.lower() == "content-type"
                     },
                 },
             )

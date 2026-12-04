@@ -17,6 +17,7 @@ class ServiceRuntime:
     platform_router: Any = None
     browsers: dict = field(default_factory=dict)
     files: dict = field(default_factory=dict)
+    health_checks: dict = field(default_factory=dict)
     auth_quota: Any = None
     auth_capacity: Any = None
     application_settings: dict = field(default_factory=dict)

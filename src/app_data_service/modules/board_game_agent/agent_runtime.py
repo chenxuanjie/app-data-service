@@ -2,7 +2,6 @@
 
 import asyncio
 import logging
-import os
 from contextvars import ContextVar
 from time import monotonic
 from typing import Annotated, Literal
@@ -23,13 +22,14 @@ from sqlalchemy import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from typing_extensions import TypedDict
 
+from app_data_service.ai.provider import DEFAULT_MODEL, ProviderSettings
+
 from .favorite_rankings import RankingLocale, RankingsUnavailable, read_favorite_rankings
-from .loomex import loomex_base_url
 
 logger = logging.getLogger(__name__)
 
 OPEN_RANKINGS = "open_rankings"
-DEFAULT_MODEL = "gpt-6.1-sol"
+
 run_stop = ContextVar[asyncio.Event | None]("board_agent_run_stop", default=None)
 run_files: ContextVar[tuple[dict, ...]] = ContextVar("board_agent_rule_files", default=())
 RUN_TIMEOUT_SECONDS = 90
@@ -349,13 +349,14 @@ async def _client_tool_capability(request, handler):
 
 
 def loomex_model(client: httpx.AsyncClient) -> ChatOpenAI:
-    key = os.environ.get("APP_DATA_BOARD_LOOMEX_API_KEY", "").strip()
+    provider = ProviderSettings.from_env()
+    key = provider.key
     if not key:
         raise ValueError("loomex_not_configured")
     return ChatOpenAI(
         model=DEFAULT_MODEL,
         api_key=key,
-        base_url=loomex_base_url(),
+        base_url=provider.base_url,
         http_async_client=client,
         http_socket_options=(),
         use_responses_api=True,
@@ -363,7 +364,7 @@ def loomex_model(client: httpx.AsyncClient) -> ChatOpenAI:
         store=False,
         reasoning={"effort": "low"},
         service_tier="default",
-        max_tokens=4096,
+        max_tokens=provider.max_output_tokens,
         max_retries=0,
     )
 

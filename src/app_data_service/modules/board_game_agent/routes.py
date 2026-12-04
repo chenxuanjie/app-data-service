@@ -20,6 +20,7 @@ from .agent_http import AgentService
 from .catalog_routes import install as install_catalog
 from .loomex import install_model_discovery
 from .rule_evidence import install as install_rule_evidence
+from .tv_online import install as install_tv_online
 from .tv_pairing import install as install_tv_pairing
 
 PREFIX = "/v1/apps/board_game_agent"
@@ -27,6 +28,7 @@ PREFIX = "/v1/apps/board_game_agent"
 
 def build_router(runtime):
     agent = AgentService(runtime.engine)
+    runtime.health_checks[agent.lifecycle.name] = agent.lifecycle.health
     router = application_router("board_game_agent", lifespan=agent.lifespan)
     agent_path = PREFIX + "/ai/agent"
     install_model_discovery(router, agent_path + "/models")
@@ -34,6 +36,7 @@ def build_router(runtime):
     install_catalog(router, runtime)
     install_rule_evidence(router, runtime)
     install_tv_pairing(router, runtime)
+    install_tv_online(router, runtime)
 
     @router.post(PREFIX + "/community/sync-credentials")
     def public_sync_credentials():

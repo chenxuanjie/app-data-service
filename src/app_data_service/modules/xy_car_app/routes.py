@@ -6,13 +6,20 @@ from urllib.parse import urlsplit
 import sqlalchemy as sa
 from fastapi import HTTPException, Query
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    model_validator,
+)
 from sqlalchemy.dialects.postgresql import JSONB, insert
 
 from app_data_service.dependencies import Actor, application_router
 from app_data_service.store import user_transaction
 
-from .assistant import install as install_assistant
+from . import assistant_sync
+from .assistant import service as assistant_service
 
 PREFIX = "/v1/apps/xy_car_app/station"
 PAGE_SIZE = 50
@@ -130,8 +137,12 @@ def private_json(payload):
 
 
 def build_router(runtime):
-    router = application_router("xy_car_app")
-    install_assistant(router)
+    agent = assistant_service()
+    runtime.health_checks[agent.lifecycle.name] = agent.lifecycle.health
+    router = application_router("xy_car_app", lifespan=agent.lifespan)
+    agent.install(router, "/v1/apps/xy_car_app/ai/agent")
+
+    assistant_sync.history.install(router, runtime)
 
     @router.get(PREFIX + "/device")
     def read_device(actor: Actor):

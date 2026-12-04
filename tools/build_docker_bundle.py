@@ -21,6 +21,7 @@ from uuid import uuid4
 
 import yaml
 from archive_cache import cached_dependency
+from configure_migrations import configure_migrations
 from configure_public_releases import validate_delivery as validate_release_delivery
 from docker_runtime import docker_runtime
 from image_archives import validate_archive as validate_archive
@@ -151,7 +152,7 @@ def build(args, log=None):
         return log.run(name, command, timeout=kwargs.pop("timeout", 120), cwd=ROOT, **kwargs)
 
     configuration = yaml.safe_load(args.compose.read_text(encoding="utf-8-sig"))
-    if set(configuration["services"]) != {"postgres", "api", "powersync"}:
+    if set(configuration["services"]) - {"migrate"} != {"postgres", "api", "powersync"}:
         raise ValueError("Use the current three-service test Compose")
     if any(
         key in service
@@ -161,6 +162,7 @@ def build(args, log=None):
         raise ValueError("Deployment must be self-contained")
     validate_api_configuration(configuration)
     validate_release_delivery(configuration)
+    configure_migrations(configuration)
 
     run([*docker, "info", "--format", "{{.OSType}}"], timeout=120)
     run([*docker, "buildx", "version"], timeout=120)

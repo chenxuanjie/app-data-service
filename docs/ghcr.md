@@ -37,11 +37,20 @@ BuildKit 缓存存于 Actions，NAS 拉取时按层摘要复用本机已有的�
    Package settings → Change visibility 为 Public。源码仓库公开不等于镜像包自动公开。
 3. 使用原 NAS 项目和实际私有 Compose，将 `api.image` 设为 `ghcr.io/chenxuanjie/app-data-service:nas`，
    并使用 `pull_policy: always` 拉取新镜像。
-4. 在 Container Manager 拉取新镜像，再更新原项目、重建 API 容器；命令行等效为
-   `docker compose pull api` 和 `docker compose up -d --no-deps api`。
-   不更改数据库/PowerSync 标签、账号、密钥、挂载和项目名，不删除数据卷。
-5. API 启动仍执行配套 Compose 规定的迁移及应用注册，核对健康状态和日志。
-   数据库迁移需单独考虑兼容性，不能把切回镜像称为回退数据库。
+4. 保留镜像与外部数据卷，移除 API 项目的旧容器后，在群晖构建、启动项目。
+   API Compose 只包含一个 `api` 服务，不需要宿主机脚本或独立迁移容器。
+   只停止而不移除旧容器，重建仍会经历临时命名，已知群晖版本可能保留错误名称。
+   群晖项目“清理”的选项和实际范围需区分容器、镜像及数据，不能把删除镜像视为必要步骤。
+5. `app-data serve` 在同一容器内先用迁移账号完成迁移与应用登记，再清除进程环境中的
+   `APP_DATA_MIGRATION_URL`，通过 exec 启动单 worker Uvicorn。
+   Compose 和 Docker 容器定义仍包含该 URL，运行数据库账号继续无 DDL 权限。
+   数据库暂时不可达时持续等待，每次连接最多 5 秒、SQL 最多 15 秒，失败后暂停重试。
+   认证失败、配置错误或迁移 SQL 错误会明确失败，不会继续启动 API。
+   API 工厂阶段数据库再次暂时掉线时同样等待；运行中断连则相关请求返回 503，恢复后继续工作。
+   数据库迁移需单独考虑兼容性，镜像回退按现有数据库状态验证。
+6. `/health` 保留数据库就绪契约，`/health/details` 汇总数据库、AI 初始化和清理任务状态，
+   组件故障返回 503，错误信息只包含类型。AI 初始化每 5 秒重试，每次最多 30 秒，
+   正常清理每 60 秒执行，清理失败每 5 秒重试。
 
 实际私有 Compose 保留在本机忽略目录，不提交 GitHub。本次云端发布不代表 NAS 已更新。
 

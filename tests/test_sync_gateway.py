@@ -1,6 +1,7 @@
 """PowerSync proxy owns both resources through every ASGI response exit."""
 
 import asyncio
+import gzip
 from contextlib import suppress
 
 import httpx
@@ -36,7 +37,10 @@ class Source:
         return httpx.Response(
             206,
             stream=stream,
-            headers={"content-type": "application/x-ndjson", "content-encoding": "identity"},
+            headers={
+                "content-type": "application/x-ndjson",
+                "content-encoding": "gzip" if self.mode == "gzip" else "identity",
+            },
         )
 
     def all_closed(self):
@@ -49,6 +53,9 @@ class SourceStream(httpx.AsyncByteStream):
         self.closed = False
 
     async def __aiter__(self):
+        if self.source.mode == "gzip":
+            yield gzip.compress(FIRST + LAST)
+            return
         yield FIRST
         if self.source.mode in {"stream-blocked", "close-blocked"}:
             await self.source.gate.wait()
@@ -77,9 +84,10 @@ def application(monkeypatch, source):
     return app
 
 
-def test_success_preserves_sync_wire_protocol_and_closes_both_resources(monkeypatch):
+@pytest.mark.parametrize("mode", ["success", "gzip"])
+def test_success_preserves_sync_wire_protocol_and_closes_both_resources(monkeypatch, mode):
     async def scenario():
-        source = Source("success")
+        source = Source(mode)
         async with serving(application(monkeypatch, source)) as origin:
             async with CLIENT(base_url=origin, timeout=3) as client:
                 response = await client.post(
@@ -95,13 +103,14 @@ def test_success_preserves_sync_wire_protocol_and_closes_both_resources(monkeypa
                 assert response.status_code == 206
                 assert response.content == FIRST + LAST
                 assert response.headers["content-type"] == "application/x-ndjson"
-                assert response.headers["content-encoding"] == "identity"
+                assert "content-encoding" not in response.headers
                 assert response.headers["x-accel-buffering"] == "no"
                 assert response.headers["cache-control"] == "no-store"
                 sent = source.requests[0]
                 assert str(sent.url) == "http://powersync.test:8080/sync/stream?cursor=fixture"
                 assert sent.method == "POST" and sent.content == b'{"checkpoint":0}'
                 assert sent.headers["Authorization"] == "Bearer fixture"
+                assert sent.headers["Accept-Encoding"] == "identity"
                 assert sent.headers["X-PowerSync-User-Agent"] == "fixture-sdk"
                 assert "cookie" not in sent.headers
                 await until(source.all_closed)

@@ -13,6 +13,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validato
 from sqlalchemy.dialects.postgresql import distinct_on, insert
 
 from app_data_service.models import Dataset, User
+from app_data_service.mutation_receipts import apply_once
 
 from .models import PERSONAL, comments, likes, preferences, receipts
 
@@ -122,29 +123,7 @@ def visible_dataset(connection, dataset_id):
 
 
 def receipt(connection, actor, identifier, payload, apply):
-    digest = hashlib.sha256(
-        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
-    # Serializes this actor's commands, including absent-row concurrent inserts.
-    connection.execute(
-        sa.text("SELECT pg_advisory_xact_lock(hashtextextended(:actor,713))"), {"actor": actor}
-    )
-    old = (
-        connection.execute(
-            sa.select(receipts).where(receipts.c.user_id == actor, receipts.c.id == identifier)
-        )
-        .mappings()
-        .one_or_none()
-    )
-    if old:
-        if old["payload_hash"] != digest:
-            raise HTTPException(409, "mutation_reused")
-        return old["result"]
-    result = apply()
-    connection.execute(
-        receipts.insert().values(user_id=actor, id=identifier, payload_hash=digest, result=result)
-    )
-    return result
+    return apply_once(connection, receipts, actor, identifier, payload, apply, lock_key=713)
 
 
 def upload(connection, actor, body):

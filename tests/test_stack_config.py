@@ -8,6 +8,29 @@ import yaml
 from sqlalchemy.engine import make_url
 
 
+def test_return_to_single_container_preserves_credentials_and_removes_migration_dependency(
+    monkeypatch,
+):
+    from copy import deepcopy
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "tools"))
+    renderer = importlib.import_module("render_stack")
+    config = renderer.stack("/volume1/test/data", "https://api.test", "https://dsm.test:5001")
+    expected = deepcopy(config)
+    api = config["services"]["api"]
+    migration_url = api["environment"].pop("APP_DATA_MIGRATION_URL")
+    config["services"]["migrate"] = {
+        "image": api["image"],
+        "environment": {"APP_DATA_DATABASE_URL": migration_url},
+        "restart": "no",
+    }
+    api["depends_on"]["migrate"] = {"condition": "service_completed_successfully"}
+    renderer.configure_migrations(config)
+    assert config == expected
+    renderer.configure_migrations(config)
+    assert config == expected
+
+
 def test_public_application_mounts_are_explicit_readonly_and_never_create_host_directories(
     monkeypatch,
 ):
@@ -61,11 +84,12 @@ def test_published_library_keeps_three_services_without_startup_import(monkeypat
         {"type": "volume", "source": "board_library_data", "target": "/data/board-library"}
     ]
     assert config["volumes"]["board_library_data"] == {}
-    assert "start_period" not in api["healthcheck"]
-    startup = api["command"][2]
+    assert api["healthcheck"]["start_period"] == "90s"
+    startup = " ".join(api["command"])
     assert "board-auto-import-library" not in startup
     assert "APP_DATA_BOARD_LIBRARY_SOURCE" not in api["environment"]
-    assert startup.index("register-applications") < startup.index("unset APP_DATA_MIGRATION_URL")
+    assert api["command"] == ["app-data", "serve"]
+    assert "APP_DATA_MIGRATION_URL" in api["environment"]
     assert "cpus" not in api and "user" not in api
     first = deepcopy(config)
     renderer.configure_board_library(config)
@@ -113,7 +137,7 @@ def test_completed_import_cleanup_preserves_existing_store_and_other_app_setting
         for k, v in before["services"]["api"]["environment"].items()
         if not k.startswith("APP_DATA_BOARD_LIBRARY_")
     }
-    assert "start_period" not in api["healthcheck"]
+    assert api["healthcheck"]["start_period"] == "90s"
     assert config["services"]["postgres"] == before["services"]["postgres"]
     assert config["services"]["powersync"] == before["services"]["powersync"]
     assert config.get("volumes") == before.get("volumes")
@@ -149,10 +173,7 @@ def test_full_synology_stack_has_private_database_and_stable_identity(monkeypatc
     assert make_url(api["environment"]["APP_DATA_DATABASE_URL"]).username == "app_runtime"
     assert api["depends_on"] == {"postgres": {"condition": "service_healthy"}}
     assert make_url(api["environment"]["APP_DATA_MIGRATION_URL"]).username == "app_migrator"
-    assert api["command"][:2] == ["/bin/sh", "-ec"]
-    startup = api["command"][2]
-    assert startup.index("app-data migrate") < startup.index("unset APP_DATA_MIGRATION_URL")
-    assert startup.index("unset APP_DATA_MIGRATION_URL") < startup.index("exec python")
+    assert api["command"] == ["app-data", "serve"]
     decoded = yaml.safe_load(
         base64.b64decode(config["services"]["powersync"]["environment"]["POWERSYNC_CONFIG_B64"])
     )

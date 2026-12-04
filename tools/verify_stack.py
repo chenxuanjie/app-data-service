@@ -336,6 +336,33 @@ def verify(args):
         assert "Database operation failed" in failed_start.stderr
         assert "Uvicorn running" not in failed_start.stderr
         report["migration_failure_prevents_api_start"] = True
+        stage = "single_container_wait_without_database"
+        subprocess.run(
+            [*compose, "stop", "--timeout", "30", "postgres"],
+            check=True,
+            timeout=60,
+        )
+        subprocess.run(
+            [*compose, "up", "-d", "--no-deps", "--pull", "never", "api"],
+            check=True,
+            timeout=120,
+        )
+        identifier = subprocess.check_output(
+            [*compose, "ps", "--quiet", "api"], text=True, timeout=15
+        ).strip()
+        print("Checking API remains running through a 70-second PostgreSQL outage", flush=True)
+        deadline = time.monotonic() + 70
+        while time.monotonic() < deadline:
+            state = json.loads(
+                subprocess.check_output(
+                    [*docker, "inspect", "--format", "{{json .}}", identifier],
+                    text=True,
+                    timeout=15,
+                )
+            )
+            assert state["State"]["Running"] and state["RestartCount"] == 0
+            time.sleep(min(5, max(0, deadline - time.monotonic())))
+        report["startup_database_absence_does_not_restart_api"] = True
         stage = "stack_startup"
         subprocess.run(
             [*compose, "up", "-d", "--wait", "--wait-timeout", "300", "--pull", "never"],
@@ -350,6 +377,11 @@ def verify(args):
             [*compose, "ps", "--all", "--services"], text=True, timeout=15
         ).splitlines()
         assert set(all_services) == set(services)
+        current = subprocess.check_output(
+            [*compose, "ps", "--quiet", "api"], text=True, timeout=15
+        ).strip()
+        assert current == identifier
+        report["single_container_migration"] = True
         report["production_services_all_running"] = ["postgres", "api", "powersync"]
         subprocess.run(
             [
@@ -370,6 +402,32 @@ def verify(args):
         stage = "api_contract"
         with httpx.Client(trust_env=False, timeout=35) as client:
             base = "http://127.0.0.1:18380"
+            stage = "runtime_database_outage"
+            subprocess.run(
+                [*compose, "stop", "--timeout", "30", "postgres"], check=True, timeout=60
+            )
+            assert client.get(base + "/health").status_code == 503
+            assert client.get(base + "/.well-known/jwks.json").status_code == 200
+            subprocess.run(
+                [*compose, "up", "-d", "--wait", "--wait-timeout", "180", "postgres"],
+                check=True,
+                timeout=240,
+            )
+            deadline = time.monotonic() + 45
+            while client.get(base + "/health").status_code != 200:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("API did not recover after PostgreSQL returned")
+                time.sleep(1)
+            state = json.loads(
+                subprocess.check_output(
+                    [*docker, "inspect", "--format", "{{json .}}", identifier],
+                    text=True,
+                    timeout=15,
+                )
+            )
+            assert state["State"]["Running"] and state["RestartCount"] == 0
+            report["runtime_database_outage_recovers_without_restart"] = True
+            stage = "api_contract"
             for path in ["/", "/settings/account", "/index.html", "/main.dart.js"]:
                 assert client.get(base + path).status_code == 404
             assert client.get(base + "/missing.js").status_code == 404
@@ -421,7 +479,56 @@ def verify(args):
                 assert saved.strip() == "1"
                 report["publicRelease"]["sqlPublication"] = True
                 stage = "public_release_restart_persistence"
-                subprocess.run([*compose, "restart", "api"], check=True, timeout=60)
+                previous = subprocess.check_output(
+                    [*compose, "ps", "--quiet", "api"], text=True, timeout=15
+                ).strip()
+                since = str(int(time.time()))
+                subprocess.run([*compose, "stop", "--timeout", "30", "api"], check=True, timeout=60)
+                subprocess.run([*compose, "rm", "--force", "api"], check=True, timeout=30)
+                subprocess.run(
+                    [
+                        *compose,
+                        "up",
+                        "-d",
+                        "--no-deps",
+                        "--pull",
+                        "never",
+                        "--wait",
+                        "--wait-timeout",
+                        "180",
+                        "api",
+                    ],
+                    check=True,
+                    timeout=240,
+                )
+                current = subprocess.check_output(
+                    [*compose, "ps", "--quiet", "api"], text=True, timeout=15
+                ).strip()
+                assert previous and current and previous != current
+                name = subprocess.check_output(
+                    [*docker, "inspect", "--format", "{{.Name}}", current], text=True, timeout=15
+                ).strip()
+                assert name == "/" + directory.name + "-api-1"
+                events = subprocess.check_output(
+                    [
+                        *docker,
+                        "events",
+                        "--since",
+                        since,
+                        "--until",
+                        str(int(time.time()) + 1),
+                        "--filter",
+                        "container=" + current,
+                        "--filter",
+                        "event=rename",
+                        "--format",
+                        "{{.Action}}",
+                    ],
+                    text=True,
+                    timeout=15,
+                ).strip()
+                assert not events, "API replacement unexpectedly renamed the container"
+                report["api_replacement_without_rename"] = True
                 deadline = time.monotonic() + 45
                 while True:
                     try:

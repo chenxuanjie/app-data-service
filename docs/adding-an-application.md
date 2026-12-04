@@ -61,3 +61,8 @@
 更新清单和同步流。它只安装到随机测试数据库，不在生产安装清单中，也不是新交付的笔记产品。
 `tests/test_application_modules.py` 验证它复用未修改的公共登录与会话；另覆盖纯身份应用。
 `tools/run_sync_probe.py --docker native --application-scope-only` 使用该第三模块验证真实同步流隔离。
+
+## AI 助手
+
+需要助手时使用[公共 AI 助手接入](shared-ai-assistant.md)中的运行服务、历史注册和迁移函数。
+业务模块只配置上下文与工具，不复制其他应用的运行管理或账号透传。

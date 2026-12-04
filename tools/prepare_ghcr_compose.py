@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 
 import yaml
+from configure_migrations import configure_migrations
 from configure_public_releases import validate_delivery
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -37,6 +38,7 @@ def render(configuration, image, revision, inspection, validation):
     validate_delivery(configuration)
     configuration["services"]["api"]["image"] = image
     configuration["services"]["api"]["pull_policy"] = "always"
+    configure_migrations(configuration)
     return configuration
 
 

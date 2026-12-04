@@ -8,6 +8,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import yaml
+from configure_migrations import configure_migrations
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from render_sync_config import render as render_sync_config
@@ -22,16 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def api_start_command():
-    """Migrate first, then replace the shell with the long-running API process."""
-    return [
-        "/bin/sh",
-        "-ec",
-        'APP_DATA_DATABASE_URL="$$APP_DATA_MIGRATION_URL" app-data migrate\n'
-        'APP_DATA_DATABASE_URL="$$APP_DATA_MIGRATION_URL" app-data register-applications\n'
-        "unset APP_DATA_MIGRATION_URL\n"
-        "exec python -m uvicorn app_data_service.api:from_environment --factory "
-        "--host 0.0.0.0 --port 8000 --no-access-log --no-proxy-headers",
-    ]
+    return ["app-data", "serve"]
 
 
 def stack(
@@ -217,6 +209,7 @@ REVOKE ALL ON DATABASE powersync_storage FROM PUBLIC;
         service["platform"] = "linux/amd64"
     if board_library:
         configure_board_library(configuration)
+    configure_migrations(configuration)
     return configuration
 
 
@@ -245,6 +238,7 @@ def remove_board_library_startup(configuration):
     if api.get("healthcheck", {}).get("start_period") == "10m":
         api["healthcheck"].pop("start_period")
     api["command"] = api_start_command()
+    api.setdefault("healthcheck", {})["start_period"] = "90s"
 
 
 def configure_board_library(configuration):

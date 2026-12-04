@@ -19,7 +19,8 @@ def test_container_validation_uses_current_application_contract(monkeypatch):
     assert settings["zheri"]["browser_origin"] != settings["board_game_agent"]["browser_origin"]
     assert "APP_DATA_BROWSER_ORIGIN" not in api["environment"]
     assert "APP_DATA_UPDATES_ROOT" not in api["environment"]
-    assert "app-data register-applications" in api["command"][2]
+    assert "migrate" not in configuration["services"]
+    assert api["command"] == ["app-data", "serve"]
     bundler = importlib.import_module("build_docker_bundle")
     bundler.validate_api_configuration(configuration)
     bundler.validate_release_delivery(configuration)
