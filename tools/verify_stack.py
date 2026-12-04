@@ -320,8 +320,8 @@ def verify(args):
                 "-T",
                 "--no-deps",
                 "-e",
-                "APP_DATA_MIGRATION_URL=postgresql+psycopg://app_migrator:fixture-invalid@postgres:5432/app_data",
-                "api",
+                "APP_DATA_DATABASE_URL=postgresql+psycopg://app_migrator:fixture-invalid@postgres:5432/app_data",
+                "migrate",
             ],
             capture_output=True,
             text=True,
@@ -336,6 +336,13 @@ def verify(args):
         assert "Database operation failed" in failed_start.stderr
         assert "Uvicorn running" not in failed_start.stderr
         report["migration_failure_prevents_api_start"] = True
+        stage = "disposable_migration"
+        subprocess.run(
+            [*compose, "run", "--rm", "-T", "--no-deps", "--pull", "never", "migrate"],
+            check=True,
+            timeout=300,
+        )
+        report["migration_container_removed"] = True
         stage = "stack_startup"
         subprocess.run(
             [*compose, "up", "-d", "--wait", "--wait-timeout", "300", "--pull", "never"],

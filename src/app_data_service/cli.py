@@ -10,6 +10,7 @@ from alembic.config import Config
 from sqlalchemy.exc import DBAPIError
 
 from app_data_service.config import database_url, make_engine
+from app_data_service.startup import check_connection, wait_for_database
 
 ROOT = Path(os.environ.get("APP_DATA_PROJECT_ROOT", Path(__file__).resolve().parents[2])).resolve()
 
@@ -34,6 +35,31 @@ def migrate(url: str) -> None:
             os.environ.pop("APP_DATA_DATABASE_URL", None)
         else:
             os.environ["APP_DATA_DATABASE_URL"] = previous
+
+
+def initialize_database(url):
+    engine = make_engine(url)
+    try:
+        wait_for_database(lambda: check_connection(engine))
+        with engine.connect() as connection:
+            if not connection.exec_driver_sql(
+                "SELECT pg_try_advisory_lock(1834910329)"
+            ).scalar_one():
+                raise ValueError("Another database deployment is running")
+            connection.commit()
+            try:
+                migrate(url)
+                from .modules.registry import installed_applications
+                from .registration import register_application
+
+                with connection.begin():
+                    connection.exec_driver_sql("SET LOCAL transaction_timeout = '20s'")
+                    for definition in installed_applications().definitions:
+                        register_application(connection, definition)
+            finally:
+                connection.exec_driver_sql("SELECT pg_advisory_unlock(1834910329)")
+    finally:
+        engine.dispose()
 
 
 def inspect_database(url: str, *, applications=None) -> dict:
@@ -75,6 +101,7 @@ def main() -> None:
     parser.add_argument("--local", action="store_true", help="Use the ignored local dev profile")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("migrate")
+    commands.add_parser("initialize", help="Wait for PostgreSQL, migrate and register applications")
     commands.add_parser(
         "register-applications", help="Register installed modules after schema migrations"
     )
@@ -98,6 +125,9 @@ def main() -> None:
             )
         if hasattr(args, "handler"):
             output = args.handler(args, urls)
+        elif args.command == "initialize":
+            initialize_database(urls["migrator"])
+            output = {"initialized": True}
         elif args.command == "migrate":
             migrate(urls["migrator"])
             output = {"migration": "head", "completed": True}

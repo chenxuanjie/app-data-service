@@ -37,11 +37,16 @@ BuildKit 缓存存于 Actions，NAS 拉取时按层摘要复用本机已有的�
    Package settings → Change visibility 为 Public。源码仓库公开不等于镜像包自动公开。
 3. 使用原 NAS 项目和实际私有 Compose，将 `api.image` 设为 `ghcr.io/chenxuanjie/app-data-service:nas`，
    并使用 `pull_policy: always` 拉取新镜像。
-4. 在 Container Manager 拉取新镜像，再更新原项目、重建 API 容器；命令行等效为
-   `docker compose pull api` 和 `docker compose up -d --no-deps api`。
-   不更改数据库/PowerSync 标签、账号、密钥、挂载和项目名，不删除数据卷。
-5. API 启动仍执行配套 Compose 规定的迁移及应用注册，核对健康状态和日志。
-   数据库迁移需单独考虑兼容性，不能把切回镜像称为回退数据库。
+4. 把配套的 `deploy-api.sh` 放到 API Compose 同一目录，在该目录执行
+   `sh deploy-api.sh`。脚本拉取镜像，运行 `docker compose run --rm migrate`，
+   保存迁移日志与退出码，成功后更新 API。迁移容器在成功和失败结束后均删除。
+   维护服务使用 `maintenance` profile，普通项目启动只启动常驻服务。
+5. API 启动使用运行账号检查数据库登记，暂时断连时有界等待。
+   迁移与应用注册由临时容器的 `app-data initialize` 执行，使用同一镜像和独立迁移账号。
+   数据库迁移需单独考虑兼容性，镜像回退按现有数据库状态验证。
+6. `/health` 保留数据库就绪契约，`/health/details` 汇总数据库、AI 初始化和清理任务状态，
+   组件故障返回 503，错误信息只包含类型。AI 初始化每 5 秒重试，每次最多 30 秒，
+   正常清理每 60 秒执行，清理失败每 5 秒重试。
 
 实际私有 Compose 保留在本机忽略目录，不提交 GitHub。本次云端发布不代表 NAS 已更新。
 

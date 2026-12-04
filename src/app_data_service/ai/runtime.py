@@ -9,9 +9,10 @@ import copy
 import hashlib
 import json
 import logging
+import math
 import os
 from collections.abc import Callable
-from contextlib import AsyncExitStack, aclosing, asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
 from time import monotonic, time
 from typing import Annotated, Literal
@@ -26,6 +27,7 @@ from pydantic import BaseModel, Field, StringConstraints, ValidationError
 from app_data_service.applications import application_id
 
 from .checkpoint import PostgresThreads
+from .lifecycle import RecoveringService
 from .provider import (
     AGENT_MODELS,
     GENERATION_OPTIONS,
@@ -128,6 +130,41 @@ async def model_output(settings, model, context, instructions, messages):
         raise ValueError("assistant_incomplete")
 
 
+def validate_thread(thread):
+    if not isinstance(thread, dict) or thread.get("format") != 1:
+        raise ValueError("assistant_checkpoint_format")
+    fields = {
+        "owner": str,
+        "threadId": str,
+        "checkpoint": list,
+        "runs": dict,
+        "seen": dict,
+        "order": list,
+    }
+    if any(not isinstance(thread.get(key), kind) for key, kind in fields.items()):
+        raise ValueError("assistant_checkpoint_fields")
+    touched = thread.get("touched")
+    if type(touched) not in (int, float) or not math.isfinite(touched):
+        raise ValueError("assistant_checkpoint_timestamp")
+    if any(not isinstance(item, str) for item in thread["order"]):
+        raise ValueError("assistant_checkpoint_order")
+    if set(thread["order"]) != set(thread["runs"]) or len(thread["order"]) != len(thread["runs"]):
+        raise ValueError("assistant_checkpoint_order")
+    for key, receipt in thread["runs"].items():
+        if (
+            not isinstance(receipt, dict)
+            or receipt.get("state") not in {"running", "completed", "failed"}
+            or not isinstance(receipt.get("messageId"), str)
+            or not isinstance(thread["seen"].get(key), str)
+        ):
+            raise ValueError("assistant_checkpoint_receipt")
+    if any(
+        not isinstance(message, dict) or not isinstance(message.get("content"), str)
+        for message in thread["checkpoint"]
+    ):
+        raise ValueError("assistant_checkpoint_messages")
+
+
 class AssistantService:
     def __init__(self, profile: AssistantProfile):
         self.profile = profile
@@ -140,6 +177,13 @@ class AssistantService:
         self.threads = {}
         self.stops = {}
         self.lock = asyncio.Lock()
+        self.lifecycle = RecoveringService(
+            profile.app_id + "_assistant",
+            self._initialize,
+            self._cleanup,
+            self._reset,
+            lambda: bool(self.provider.key),
+        )
 
     @asynccontextmanager
     async def locked(self):
@@ -149,52 +193,41 @@ class AssistantService:
         except TimeoutError:
             raise HTTPException(503, "assistant_busy") from None
 
+    def _reset(self):
+        self.ready = False
+        self.storage = None
+        self.threads = {}
+
+    async def _initialize(self, resources):
+        if self.dsn:
+            self.storage = await resources.enter_async_context(
+                PostgresThreads.open(self.dsn, namespace=self.profile.app_id)
+            )
+            threads = await self.storage.load()
+            for thread in threads.values():
+                validate_thread(thread)
+            for key, thread in threads.items():
+                for receipt in thread["runs"].values():
+                    if receipt["state"] == "running":
+                        receipt.update(state="failed", code="assistant_interrupted")
+                await self._save(key, thread)
+            self.threads = threads
+        self.ready = True
+
     @asynccontextmanager
     async def lifespan(self, _app):
-        async with AsyncExitStack() as resources:
-            if self.provider.key and self.dsn:
-                try:
-                    self.storage = await resources.enter_async_context(
-                        PostgresThreads.open(self.dsn, namespace=self.profile.app_id)
-                    )
-                    self.threads = await self.storage.load()
-                    for key, thread in self.threads.items():
-                        if thread.get("format") != 1:
-                            raise ValueError("assistant_checkpoint_format")
-                        for receipt in thread["runs"].values():
-                            if receipt["state"] == "running":
-                                receipt.update(state="failed", code="assistant_interrupted")
-                        await self._save(key, thread)
-                    self.ready = True
-                except STORAGE_ERRORS as error:
-                    logger.error(
-                        "assistant app=%s startup_error=%s",
-                        self.profile.app_id,
-                        type(error).__name__,
-                    )
-                    self.ready = False
-                    await resources.aclose()
-                    self.storage = None
-            cleanup = asyncio.create_task(self._cleanup())
+        async with self.lifecycle.lifespan():
             try:
                 yield
             finally:
                 for stop in self.stops.values():
                     stop.set()
-                cleanup.cancel()
-                await asyncio.gather(cleanup, return_exceptions=True)
-                self.ready = False
 
     async def _cleanup(self):
-        while True:
-            await asyncio.sleep(60)
-            try:
-                async with self.locked():
-                    await self._prune()
-            except (*STORAGE_ERRORS, HTTPException) as error:
-                logger.warning(
-                    "assistant app=%s cleanup_error=%s", self.profile.app_id, type(error).__name__
-                )
+        async with self.locked():
+            if self.storage:
+                await self.storage.reconnect()
+            await self._prune()
 
     async def _prune(self):
         for key, thread in tuple(self.threads.items()):

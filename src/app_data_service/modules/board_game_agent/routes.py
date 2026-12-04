@@ -28,6 +28,7 @@ PREFIX = "/v1/apps/board_game_agent"
 
 def build_router(runtime):
     agent = AgentService(runtime.engine)
+    runtime.health_checks[agent.lifecycle.name] = agent.lifecycle.health
     router = application_router("board_game_agent", lifespan=agent.lifespan)
     agent_path = PREFIX + "/ai/agent"
     install_model_discovery(router, agent_path + "/models")

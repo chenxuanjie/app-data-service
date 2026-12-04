@@ -138,6 +138,7 @@ def private_json(payload):
 
 def build_router(runtime):
     agent = assistant_service()
+    runtime.health_checks[agent.lifecycle.name] = agent.lifecycle.health
     router = application_router("xy_car_app", lifespan=agent.lifespan)
     agent.install(router, "/v1/apps/xy_car_app/ai/agent")
 

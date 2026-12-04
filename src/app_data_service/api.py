@@ -30,6 +30,7 @@ from .modules.xy_car_app.discovery import build_router as discovery_router
 from .platform_routes import build_router
 from .runtime import ServiceRuntime
 from .sessions import SessionManager
+from .startup import wait_for_database
 from .sync_gateway import install as install_sync_gateway
 
 
@@ -71,7 +72,7 @@ def create_app(
     applications = applications or (sessions.applications if sessions else installed_applications())
     if sessions and sessions.applications is not applications:
         raise ValueError("Authentication and API must use the same installed registry")
-    applications.validate_database(engine)
+    wait_for_database(lambda: applications.validate_database(engine))
     settings = applications.validate_settings(application_settings or {})
 
     @asynccontextmanager
@@ -165,6 +166,27 @@ def create_app(
         with engine.connect() as connection:
             connection.exec_driver_sql("SELECT 1")
         return {"status": "ok"}
+
+    @app.get("/health/details")
+    def health_details():
+        database = "ready"
+        try:
+            with engine.connect() as connection:
+                connection.exec_driver_sql("SELECT 1")
+        except (DBAPIError, PoolTimeout):
+            database = "unavailable"
+        components = {name: check() for name, check in runtime.health_checks.items()}
+        ready = database == "ready" and all(
+            item["status"] in {"ready", "disabled"} for item in components.values()
+        )
+        return JSONResponse(
+            {
+                "status": "ok" if ready else "degraded",
+                "database": database,
+                "components": components,
+            },
+            status_code=200 if ready else 503,
+        )
 
     @app.get("/.well-known/jwks.json")
     def jwks():

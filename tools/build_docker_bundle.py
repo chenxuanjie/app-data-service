@@ -151,7 +151,7 @@ def build(args, log=None):
         return log.run(name, command, timeout=kwargs.pop("timeout", 120), cwd=ROOT, **kwargs)
 
     configuration = yaml.safe_load(args.compose.read_text(encoding="utf-8-sig"))
-    if set(configuration["services"]) != {"postgres", "api", "powersync"}:
+    if set(configuration["services"]) - {"migrate"} != {"postgres", "api", "powersync"}:
         raise ValueError("Use the current three-service test Compose")
     if any(
         key in service
