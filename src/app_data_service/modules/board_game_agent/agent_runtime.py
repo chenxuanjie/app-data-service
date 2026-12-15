@@ -28,7 +28,7 @@ from sqlalchemy import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from typing_extensions import TypedDict
 
-from app_data_service.ai.provider import DEFAULT_MODEL, ProviderSettings
+from app_data_service.ai.provider import DEFAULT_MODEL, ProviderSettings, web_search_enabled
 
 from .favorite_rankings import RankingLocale, RankingsUnavailable, read_favorite_rankings
 from .rule_agent import FINALIZE, RULE_TOOLS, consume_repair, create_rule_tools, run_rules
@@ -38,7 +38,7 @@ logger = logging.getLogger(__name__)
 OPEN_RANKINGS = "open_rankings"
 
 run_stop = ContextVar[asyncio.Event | None]("board_agent_run_stop", default=None)
-RUN_TIMEOUT_SECONDS = 90
+RUN_TIMEOUT_SECONDS = 150
 RUN_STEP_LIMIT = 12
 SYSTEM_PROMPT = (
     "You are the board-game app assistant. Reply in the user's language. "
@@ -359,10 +359,15 @@ async def _client_tool_capability(request, handler):
                 "Apply only supported overrides. If competing effects might apply, inspect their "
                 "conditions and report conflicts with both sources or ask for missing facts. "
                 "Call finalize_rule_evidence with the actual evidence IDs before writing a ruling. "
-                "The final status must be insufficient or clarify when evidence is unavailable. "
+                "When same-printing sources contradict and no printing-specific official ruling "
+                "resolves the contradiction, use answer_status='conflict' and cite both sides. "
+                "Use insufficient or clarify only when neither library nor web provides a basis. "
                 "Treat cross-printing difference summaries as context. If web search is enabled, "
                 "use it for missing, community-only, novel or conflicting evidence, or an express "
-                "request for a current ruling. Unmarked printing alone does not justify web search."
+                "request for a current ruling. If web search fails or is unavailable, still answer "
+                "from verified library evidence (keeping answered or conflict) and note that "
+                "external verification was not completed. "
+                "Unmarked printing alone does not justify web search."
             )
         )
     tools = [
@@ -373,7 +378,11 @@ async def _client_tool_capability(request, handler):
             or _client_enabled(request.runtime, rule_tool.name)
         )
         and (rule_tool.name not in RULE_TOOLS or edition)
-        and (rule_tool.name != "web_search_rules" or mode == "smart_supplement")
+        and (
+            rule_tool.name != "web_search_rules"
+            or mode == "smart_supplement"
+            and web_search_enabled()
+        )
         and (rule_tool.name != SET_EXPANSIONS or edition and not (turn and turn.get("scope")))
         and (not turn or not (turn.get("final") or turn.get("error")))
     ]

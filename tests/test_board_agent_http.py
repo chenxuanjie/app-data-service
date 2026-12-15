@@ -655,3 +655,24 @@ def test_deleted_threads_do_not_block_new_threads(monkeypatch):
             assert events(second)[-1]["type"] == "RUN_FINISHED"
 
     asyncio.run(scenario())
+
+
+def test_web_search_env_toggle_hides_tool_in_smart_supplement(monkeypatch):
+    monkeypatch.setenv("APP_DATA_AI_WEB_SEARCH_ENABLED", "false")
+    sent = []
+
+    def provider(request):
+        sent.append(json.loads(request.content))
+        return model_stream(["No web search offered."])
+
+    async def scenario():
+        async with endpoint(monkeypatch, provider) as (client, _):
+            command = body("rules")
+            command["options"] = {"edition_id": "first", "answer_mode": "smart_supplement"}
+            stream = events(await client.post(PATH, json=command))
+            assert stream[-1]["type"] == "RUN_FINISHED", stream
+        tool_names = {t["name"] for t in sent[0]["tools"]}
+        assert "search_game_rules" in tool_names
+        assert "web_search_rules" not in tool_names
+
+    asyncio.run(scenario())

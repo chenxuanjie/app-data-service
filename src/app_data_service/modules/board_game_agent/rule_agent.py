@@ -2,7 +2,10 @@
 
 import asyncio
 import json
+import logging
+import re
 from contextvars import ContextVar
+from time import monotonic
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
@@ -14,6 +17,11 @@ from pydantic import Field, ValidationError
 from app_data_service.ai.provider import DEFAULT_MODEL, ProviderSettings
 
 from . import rule_search as rules
+
+logger = logging.getLogger(__name__)
+WEB_SEARCH_TIMEOUT_SECONDS = 60
+_MARKDOWN_LINK = re.compile(r"\[([^\]\n]{1,200})\]\((https://[^\s)<>\"']+)\)")
+_BARE_HTTPS = re.compile(r"https://[^\s<>\"'\]）}，。；！？、]+")
 
 run_rules: ContextVar[dict | None] = ContextVar("board_rule_turn", default=None)
 EVIDENCE_TOOLS = frozenset(("search_game_rules", "read_rule_sections", "web_search_rules"))
@@ -110,45 +118,84 @@ def finalize(turn, status, evidence_ids):
     return result("rule_evidence_finalized", finalized)
 
 
-async def fetch_web_evidence(client, provider, game, query):
-    if not provider.key or client is None:
-        return None
+def _clean_prose_url(url):
+    cleaned = url.rstrip(".,;:!?}\"'")
+    while cleaned.endswith(")") and cleaned.count(")") > cleaned.count("("):
+        cleaned = cleaned[:-1]
+    return cleaned
+
+
+def _validate_https_urls(items, *, strip_prose=False):
+    valid = []
+    seen = set()
+    for url, title in items:
+        if not isinstance(url, str):
+            continue
+        candidate = _clean_prose_url(url) if strip_prose else url
+        if len(candidate) > 2048 or candidate in seen:
+            continue
+        try:
+            parsed = urlsplit(candidate)
+        except ValueError:
+            continue
+        if (
+            parsed.scheme == "https"
+            and parsed.hostname
+            and not parsed.username
+            and not parsed.password
+        ):
+            seen.add(candidate)
+            valid.append((candidate, str(title or parsed.hostname)[:200]))
+            if len(valid) >= 8:
+                break
+    return valid
+
+
+def _extract_text_urls(text):
+    candidates = [(url, title.strip()) for title, url in _MARKDOWN_LINK.findall(text)]
+    candidates.extend((url, None) for url in _BARE_HTTPS.findall(text))
+    return _validate_https_urls(candidates, strip_prose=True)
+
+
+def _collect_item_citations(item, annotations, fallback_text):
+    checked = item.get("type") == "web_search_call" and item.get("status") == "completed"
+    for part in item.get("content", []):
+        if isinstance(part, dict):
+            text = part.get("text")
+            if isinstance(text, str) and text:
+                fallback_text.append(text)
+            for annotation in part.get("annotations", []):
+                if isinstance(annotation, dict) and annotation.get("type") == "url_citation":
+                    annotations[annotation.get("url")] = annotation.get("title")
+    return checked
+
+
+async def _stream_web_search(client, provider, prompt, tool_type):
     checked = completed = False
     annotations = {}
     summary = []
+    fallback_text = []
     size = 0
     try:
-        async with (
-            asyncio.timeout(25),
-            client.stream(
-                "POST",
-                provider.base_url + "/responses",
-                headers={"Authorization": "Bearer " + provider.key, "Accept": "text/event-stream"},
-                json={
-                    "model": DEFAULT_MODEL,
-                    "input": [
-                        {
-                            "role": "user",
-                            "content": (
-                                f"Find published board-game rules for {game!r} and {query!r}. "
-                                "Verify the printing and expansion when specified. "
-                                "Prefer primary pages, "
-                                "cite the specific sources, and describe uncertainty."
-                            ),
-                        }
-                    ],
-                    "tools": [{"type": "web_search"}],
-                    "tool_choice": {"type": "web_search"},
-                    "stream": True,
-                    "store": False,
-                },
-            ) as response,
-        ):
-            response.raise_for_status()
+        async with client.stream(
+            "POST",
+            provider.base_url + "/responses",
+            headers={"Authorization": "Bearer " + provider.key, "Accept": "text/event-stream"},
+            json={
+                "model": DEFAULT_MODEL,
+                "input": [{"role": "user", "content": prompt}],
+                "tools": [{"type": tool_type}],
+                "reasoning": {"effort": "low"},
+                "stream": True,
+                "store": False,
+            },
+        ) as response:
+            if response.status_code >= 400:
+                return None, f"http_{response.status_code}", None
             async for line in response.aiter_lines():
                 size += len(line.encode())
                 if size > 2 * 1024 * 1024:
-                    return None
+                    return None, "stream_size_limit", None
                 if not line.startswith("data:"):
                     continue
                 frame = line[5:].strip()
@@ -160,44 +207,89 @@ async def fetch_web_evidence(client, provider, game, query):
                     summary.append(event.get("delta", ""))
                 elif kind == "response.web_search_call.completed":
                     checked = True
+                elif kind == "response.output_item.done":
+                    item = event.get("item", {})
+                    if isinstance(item, dict):
+                        checked |= _collect_item_citations(item, annotations, fallback_text)
                 elif kind in ("response.failed", "response.incomplete", "error"):
-                    return None
+                    return None, "upstream_failed", None
                 elif kind == "response.completed":
                     response_body = event.get("response", {})
                     completed = response_body.get("status") == "completed"
                     for item in response_body.get("output", []):
-                        checked |= (
-                            item.get("type") == "web_search_call"
-                            and item.get("status") == "completed"
-                        )
-                        for part in item.get("content", []):
-                            for annotation in part.get("annotations", []):
-                                if annotation.get("type") == "url_citation":
-                                    annotations[annotation.get("url")] = annotation.get("title")
+                        if isinstance(item, dict):
+                            checked |= _collect_item_citations(item, annotations, fallback_text)
                 elif kind == "response.output_text.annotation.added":
                     annotation = event.get("annotation", {})
-                    if annotation.get("type") == "url_citation":
+                    if isinstance(annotation, dict) and annotation.get("type") == "url_citation":
                         annotations[annotation.get("url")] = annotation.get("title")
-    except (httpx.HTTPError, TimeoutError, ValueError, TypeError, AttributeError):
+    except TimeoutError:
+        return None, "timeout", None
+    except httpx.TimeoutException:
+        return None, "http_timeout", None
+    except httpx.HTTPError:
+        return None, "http_error", None
+    except (ValueError, TypeError, AttributeError):
+        return None, "parse_error", None
+
+    text = "".join(summary) or "".join(fallback_text)
+    if not completed:
+        return None, "incomplete", None
+    if not checked:
+        return None, "no_search_call", None
+    if not text:
+        return None, "empty_summary", None
+    source = "annotations"
+    valid = _validate_https_urls(annotations.items())
+    if not valid:
+        valid = _extract_text_urls(text)
+        source = "text_fallback"
+    if not valid:
+        return None, "no_urls", None
+    return (text[:5000], valid), "ok", source
+
+
+async def fetch_web_evidence(client, provider, game, query):
+    if not provider.web_search_enabled or not provider.key or client is None:
+        logger.info("board_web_search status=disabled")
         return None
-    valid = []
-    for url, title in annotations.items():
-        if not isinstance(url, str) or len(url) > 2048:
-            continue
-        try:
-            parsed = urlsplit(url)
-        except ValueError:
-            continue
-        if (
-            parsed.scheme == "https"
-            and parsed.hostname
-            and not parsed.username
-            and not parsed.password
-        ):
-            valid.append((url, str(title or parsed.hostname)[:200]))
-    if not (completed and checked and valid and summary):
+    prompt = (
+        f"Use web_search to verify published board-game rules, official errata, "
+        f"publisher rulings, or authoritative BGG discussions for {game!r} "
+        f"regarding: {query!r}. "
+        "Verify the exact printing and expansion when specified. "
+        "Prefer primary publisher pages and official designer/publisher posts, "
+        "cite specific https URLs, and describe any unresolved uncertainty."
+    )
+    started = monotonic()
+    tool_type = "web_search"
+    try:
+        async with asyncio.timeout(WEB_SEARCH_TIMEOUT_SECONDS):
+            output, reason, source = await _stream_web_search(client, provider, prompt, tool_type)
+            if output is None and reason == "http_400":
+                logger.warning(
+                    "board_web_search status=http_400 tool=web_search fallback=web_search_preview"
+                )
+                tool_type = "web_search_preview"
+                output, reason, source = await _stream_web_search(
+                    client, provider, prompt, tool_type
+                )
+    except TimeoutError:
+        output, reason, source = None, "timeout", None
+    elapsed_ms = int((monotonic() - started) * 1000)
+    if output is None:
+        logger.warning(
+            "board_web_search status=%s tool=%s elapsed_ms=%d", reason, tool_type, elapsed_ms
+        )
         return None
-    return "".join(summary)[:5000], valid[:8]
+    logger.info(
+        "board_web_search status=ok tool=%s source=%s urls=%d elapsed_ms=%d",
+        tool_type,
+        source,
+        len(output[1]),
+        elapsed_ms,
+    )
+    return output
 
 
 def _pop_requested_rulesets(filters):
@@ -385,7 +477,12 @@ def create_rule_tools(engine, client=None):
     async def web_search_rules(game_title: str, query: str) -> dict:
         """Verify sparse or conflicting evidence, or check a requested recent ruling online."""
         turn = run_rules.get()
-        if not turn or turn["options"].get("answer_mode") != "smart_supplement":
+        provider = ProviderSettings.from_env()
+        if (
+            not turn
+            or turn["options"].get("answer_mode") != "smart_supplement"
+            or not provider.web_search_enabled
+        ):
             return failed("web_search_unavailable")
         if turn.get("final") or turn.get("error"):
             return failed("rule_evidence_frozen")
@@ -403,7 +500,7 @@ def create_rule_tools(engine, client=None):
         )
         output = await fetch_web_evidence(
             client,
-            ProviderSettings.from_env(),
+            provider,
             scoped_game,
             turn["question"],
         )

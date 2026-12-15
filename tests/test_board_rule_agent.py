@@ -77,6 +77,8 @@ def test_web_search_requires_completion_and_actual_citations(stage):
     result = asyncio.run(scenario())
     assert len(calls) == 1
     assert calls[0]["tools"] == [{"type": "web_search"}] and calls[0]["store"] is False
+    assert "tool_choice" not in calls[0]
+    assert calls[0]["reasoning"] == {"effort": "low"}
     if stage == "completed":
         assert result == ("Referenced ruling", [("https://example.org/ruling", "Ruling")])
     else:
@@ -309,6 +311,127 @@ def test_rule_tools_accept_pinned_printing_aliases_and_reject_switches(monkeypat
                 {"query": "attack", "ruleset_ids": ["en-2017"]}
             )
             assert unavailable["code"] == "ruleset_unavailable"
+        finally:
+            rule_agent.run_rules.reset(token)
+
+    asyncio.run(scenario())
+
+
+def test_web_search_compat_fallback_text_urls_and_toggle(monkeypatch):
+    def sse(frames):
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text="".join("data: " + json.dumps(frame) + "\n\n" for frame in frames),
+        )
+
+    async def scenario():
+        # 1. HTTP 400 on web_search falls back once to web_search_preview,
+        #    and extracts https URLs from text when annotations are stripped.
+        calls = []
+
+        def fallback_respond(request):
+            payload = json.loads(request.content)
+            calls.append(payload["tools"][0]["type"])
+            if len(calls) == 1:
+                return httpx.Response(400, json={"error": "unsupported_tool"})
+            return sse(
+                [
+                    {
+                        "type": "response.output_text.delta",
+                        "delta": (
+                            "See [Publisher FAQ](https://example.org/faq) and "
+                            "https://boardgamegeek.com/thread/2923005. "
+                            "Ignore http://insecure.invalid/page and https://user:pw@bad.invalid/x."
+                        ),
+                    },
+                    {"type": "response.web_search_call.completed"},
+                    {"type": "response.completed", "response": {"status": "completed"}},
+                ]
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(fallback_respond)) as client:
+            found = await rule_agent.fetch_web_evidence(
+                client,
+                ProviderSettings("fixture", "https://provider.invalid/v1"),
+                "cabo",
+                "kamikaze",
+            )
+        assert calls == ["web_search", "web_search_preview"]
+        assert found is not None
+        assert found[1] == [
+            ("https://example.org/faq", "Publisher FAQ"),
+            ("https://boardgamegeek.com/thread/2923005", "boardgamegeek.com"),
+        ]
+
+        # 2. HTTP 500 does not retry with web_search_preview.
+        server_errors = []
+
+        def error_respond(request):
+            server_errors.append(json.loads(request.content)["tools"][0]["type"])
+            return httpx.Response(500)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(error_respond)) as client:
+            failed = await rule_agent.fetch_web_evidence(
+                client,
+                ProviderSettings("fixture", "https://provider.invalid/v1"),
+                "cabo",
+                "kamikaze",
+            )
+        assert server_errors == ["web_search"]
+        assert failed is None
+
+        # 3. Text URLs are never trusted when no web_search_call completed.
+        def unsearched_respond(_):
+            return sse(
+                [
+                    {
+                        "type": "response.output_text.delta",
+                        "delta": "Claimed link https://example.org/unsearched",
+                    },
+                    {"type": "response.completed", "response": {"status": "completed"}},
+                ]
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(unsearched_respond)) as client:
+            rejected = await rule_agent.fetch_web_evidence(
+                client,
+                ProviderSettings("fixture", "https://provider.invalid/v1"),
+                "cabo",
+                "kamikaze",
+            )
+        assert rejected is None
+
+        # 4. Explicit env toggle disables web_search without calling upstream.
+        called = []
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _: called.append(1) or httpx.Response(200))
+        ) as client:
+            disabled = await rule_agent.fetch_web_evidence(
+                client,
+                ProviderSettings(
+                    "fixture", "https://provider.invalid/v1", web_search_enabled=False
+                ),
+                "cabo",
+                "kamikaze",
+            )
+        assert disabled is None and not called
+
+        monkeypatch.setenv("APP_DATA_AI_WEB_SEARCH_ENABLED", "false")
+        tools = {item.name: item for item in rule_agent.create_rule_tools(None)}
+        turn = {
+            "options": {"edition_id": "cabo", "answer_mode": "smart_supplement"},
+            "scope": {"edition_id": "cabo", "publication_revision": 1},
+            "groups": [{"id": "en-2019/ruling", "ruleset_id": "en-2019", "expansion_ids": []}],
+            "question": "kamikaze",
+            "evidence_namespace": "d",
+        }
+        token = rule_agent.run_rules.set(turn)
+        try:
+            receipt = await tools["web_search_rules"].ainvoke(
+                {"game_title": "cabo", "query": "kamikaze"}
+            )
+            assert receipt["code"] == "web_search_unavailable"
         finally:
             rule_agent.run_rules.reset(token)
 
