@@ -676,3 +676,40 @@ def test_web_search_env_toggle_hides_tool_in_smart_supplement(monkeypatch):
         assert "web_search_rules" not in tool_names
 
     asyncio.run(scenario())
+
+
+def test_restricted_archive_refusal_finalizes_as_insufficient(monkeypatch):
+    from app_data_service.modules.board_game_agent import rule_search
+
+    monkeypatch.setattr(rule_search, "search", _evidence_fixture)
+    monkeypatch.setattr(rule_search, "pin_revision", lambda _: 7)
+    monkeypatch.setattr(rule_search, "revalidate_citations", lambda *_: True)
+    sent = []
+
+    def provider(request):
+        sent.append(json.loads(request.content))
+        if len(sent) == 1:
+            return model_stream({"query": "archive snapshot"}, tool="search_game_rules")
+        if len(sent) == 2:
+            return model_stream(
+                {"answer_status": "insufficient", "used_evidence_ids": []},
+                tool="finalize_rule_evidence",
+                call_id="call_refuse",
+            )
+        return model_stream(["Internal archive snapshots are not available."])
+
+    async def scenario():
+        async with endpoint(monkeypatch, provider) as (client, _):
+            command = body("archive")
+            command["options"] = {"edition_id": "first", "answer_mode": "library_all"}
+            stream = events(await client.post(PATH, json=command))
+            assert stream[-1]["type"] == "RUN_FINISHED", stream
+            status = (await client.get(PATH + "/thread")).json()
+            assert status["answerStatus"] == "insufficient"
+            assert status["citations"] == []
+            assert status["usedEvidenceIds"] == []
+        system_text = next(item["content"] for item in sent[0]["input"] if item["role"] == "system")
+        assert "private archive snapshots" in system_text
+        assert "answer_status='conflict'" in system_text
+
+    asyncio.run(scenario())
