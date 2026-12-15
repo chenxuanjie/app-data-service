@@ -81,3 +81,37 @@ def test_web_search_requires_completion_and_actual_citations(stage):
         assert result == ("Referenced ruling", [("https://example.org/ruling", "Ruling")])
     else:
         assert result is None
+
+
+@pytest.mark.parametrize("preset,allowed", [(None, True), ("missing", False)])
+def test_smart_missing_library_web_scope(monkeypatch, preset, allowed):
+    def missing(*args):
+        raise rule_agent.rules.RuleSearchError("rules_unavailable", 404)
+
+    async def confirmed(*args):
+        return "supported", [("https://example.org/rules", "Rules")]
+
+    monkeypatch.setattr(rule_agent.rules, "pin_revision", lambda _: 1)
+    monkeypatch.setattr(rule_agent.rules, "read_toc", missing)
+    monkeypatch.setattr(rule_agent.rules, "revalidate_citations", lambda *_: True)
+    monkeypatch.setattr(rule_agent, "fetch_web_evidence", confirmed)
+    options = {"edition_id": "first", "answer_mode": "smart_supplement"}
+    if preset:
+        options["ruleset_id"] = preset
+    turn = {"options": options, "question": "setup", "evidence_namespace": "a"}
+
+    async def scenario():
+        tools = {item.name: item for item in rule_agent.create_rule_tools(None)}
+        token = rule_agent.run_rules.set(turn)
+        try:
+            result = await tools["get_rule_toc"].ainvoke({"edition_id": "first"})
+            assert result["code"] == "rules_unavailable"
+            web = await tools["web_search_rules"].ainvoke({"game_title": "first", "query": "setup"})
+            assert (web["status"] == "succeeded") is allowed
+            if allowed:
+                assert web["data"]["citations"][0]["sourceType"] == "web_search"
+                assert "last_failure" not in turn
+        finally:
+            rule_agent.run_rules.reset(token)
+
+    asyncio.run(scenario())

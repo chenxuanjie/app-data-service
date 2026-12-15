@@ -715,6 +715,7 @@ class AgentService:
             yield encoder.encode(RunStartedEvent(thread_id=body.thread_id, run_id=body.run_id))
             if call_id := result.get("finalizeCallId"):
                 receipt = {
+                    "replayMessageId": result["messageId"],
                     "status": "succeeded",
                     "code": "rule_evidence_finalized",
                     "data": {

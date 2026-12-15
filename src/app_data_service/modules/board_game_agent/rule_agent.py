@@ -209,7 +209,7 @@ def create_rule_tools(engine, client=None):
             turn["required"] = True
         options = turn["options"]
         if not options.get("edition_id") or options["edition_id"] != edition_id:
-            return failed("rule_edition_out_of_scope")
+            return failed("rule_edition_out_of_scope", edition_id=options.get("edition_id"))
         scope = turn.get("scope")
         filters = {k: v for k, v in (filters or {}).items() if v is not None}
         if scope is None:
@@ -221,6 +221,10 @@ def create_rule_tools(engine, client=None):
                 turn["last_failure"] = str(error)
                 return failed(str(error), **error.context)
             preset = options.get("ruleset_id")
+            if preset and filters.get("ruleset_ids"):
+                if filters["ruleset_ids"] != [preset]:
+                    return failed("rule_scope_already_pinned")
+                filters.pop("ruleset_ids")
             if preset and filters.get("ruleset_id", preset) != preset:
                 return failed("rule_scope_already_pinned")
             scope = {
@@ -257,6 +261,31 @@ def create_rule_tools(engine, client=None):
             return result("rule_evidence" if required else "rule_toc", data)
         except rules.RuleSearchError as error:
             turn["last_failure"] = str(error)
+            if (
+                str(error) == "rules_unavailable"
+                and scope.get("answer_mode") == "smart_supplement"
+                and not any(
+                    scope.get(k)
+                    for k in (
+                        "ruleset_id",
+                        "ruleset_ids",
+                        "enabled_expansion_ids",
+                        "query_expansion_ids",
+                        "excluded_expansion_ids",
+                    )
+                )
+                and await asyncio.to_thread(rules.revalidate_citations, engine, scope, [])
+            ):
+                # Only a currently published game with no local rules may use
+                # a base-game web scope. Never invent a printing for a 422.
+                turn["scope"] = scope
+                turn["groups"] = [
+                    {
+                        "id": "unknown/base",
+                        "ruleset_id": "unknown",
+                        "expansion_ids": [],
+                    }
+                ]
             if str(error) == "ruleset_unavailable":
                 turn["ruleset_unavailable"] = error.context
             return failed(str(error), **error.context)
@@ -337,6 +366,7 @@ def create_rule_tools(engine, client=None):
         )
         if output is None:
             return failed("web_search_unverified")
+        turn.pop("last_failure", None)
         summary, urls = output
         data = {
             "revision": scope["publication_revision"],

@@ -395,6 +395,15 @@ def detail(c, revision, row, locale):
         .all()
     )
     result["resources"] = [resource_data(r) for r in available]
+    default_ruleset = (
+        sa.select(m.rulesets.c.ruleset_id)
+        .where(
+            m.rulesets.c.batch_id == batch,
+            m.rulesets.c.edition_id == key,
+            m.rulesets.c.is_default,
+        )
+        .scalar_subquery()
+    )
     result["expansions"] = [
         {
             **dict(expansion),
@@ -415,6 +424,8 @@ def detail(c, revision, row, locale):
                 m.expansions.c.compatible_rulesets,
                 m.expansions.c.requires,
                 m.expansions.c.incompatible_with,
+                m.expansions.c.incompatibility_refs,
+                default_ruleset.label("default_ruleset"),
                 m.expansions.c.status,
                 m.expansions.c.linked_edition_id,
             )

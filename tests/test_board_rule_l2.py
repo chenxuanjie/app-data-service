@@ -107,7 +107,8 @@ def test_local_corpus_l2(request, tmp_path):
         pytest.skip("Set BOARD_L2_LIBRARY to your local v3.9 source corpus for L2.")
     db = request.getfixturevalue("db")
     root = Path(directory)
-    plan = plan_library(root)
+    game_filter = os.environ.get("BOARD_L2_GAME")
+    plan = plan_library(root, [game_filter] if game_filter else None)
     assert not plan.errors, plan.errors
     store = tmp_path / "objects"
     store.mkdir()

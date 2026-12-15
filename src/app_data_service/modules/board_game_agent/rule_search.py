@@ -432,6 +432,8 @@ def _cite(result, row, group, expansions, current_resources):
         ):
             if column in ref:
                 citation[wire] = ref[column]
+        if ref.get("permalink"):
+            citation["permalink"] = ref["permalink"]
         if ref.get("source_id"):
             citation["sourceId"] = ref["source_id"]
         if source:
