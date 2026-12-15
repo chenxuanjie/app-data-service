@@ -60,15 +60,7 @@ def _rows(connection, table, edition):
     ).mappings()
 
 
-def _rulesets(connection, edition, options):
-    saved = {row["ruleset_id"]: row for row in _rows(connection, m.rulesets, edition)}
-    requested = options.ruleset_ids or ([options.ruleset_id] if options.ruleset_id else [])
-    if not saved:
-        raise RuleSearchError("rules_unavailable", 404)
-    if not requested:
-        return [next(row for row in saved.values() if row["is_default"])]
-    if len(requested) > 1 and options.intent != "compare":
-        raise RuleSearchError("ruleset_comparison_required")
+def _match_rulesets(saved, requested):
     selected = {}
     for label in requested:
         matches = [
@@ -80,6 +72,18 @@ def _rulesets(connection, edition, options):
             raise RuleSearchError("ruleset_unavailable", ruleset_id=label)
         selected[matches[0]["ruleset_id"]] = matches[0]
     return list(selected.values())
+
+
+def _rulesets(connection, edition, options):
+    saved = {row["ruleset_id"]: row for row in _rows(connection, m.rulesets, edition)}
+    requested = options.ruleset_ids or ([options.ruleset_id] if options.ruleset_id else [])
+    if not saved:
+        raise RuleSearchError("rules_unavailable", 404)
+    if not requested:
+        return [next(row for row in saved.values() if row["is_default"])]
+    if len(requested) > 1 and options.intent != "compare":
+        raise RuleSearchError("ruleset_comparison_required")
+    return _match_rulesets(saved, requested)
 
 
 def _effective(expansions, selected, excluded, ruleset):
@@ -679,6 +683,23 @@ def pin_revision(engine):
         if revision is None:
             raise RuleSearchError("rules_unavailable", 404)
         return revision
+
+
+def resolve_rulesets(engine, edition_id, publication_revision, requested):
+    """Map requested printing IDs or aliases to canonical ruleset IDs at the pinned revision."""
+    if engine is None or not requested:
+        return None
+    with public_snapshot(engine) as (connection, current):
+        if current is None:
+            return None
+        edition = edition_row(connection, publication_revision, edition_id)
+        if edition is None or edition_row(connection, current, edition_id) is None:
+            return None
+        saved = {row["ruleset_id"]: row for row in _rows(connection, m.rulesets, edition)}
+        try:
+            return [row["ruleset_id"] for row in _match_rulesets(saved, requested)]
+        except RuleSearchError:
+            return None
 
 
 def revalidate_citations(engine, scope, citations):

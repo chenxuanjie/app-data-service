@@ -334,11 +334,11 @@ async def _client_tool_capability(request, handler):
         system = SystemMessage(
             content=(
                 SYSTEM_PROMPT
-                + f" Current edition_id is {edition!r}. Answer mode is {mode}."
+                + f" Bound game is {edition!r}. Answer mode is {mode}."
                 + f" Configured printing: {options.get('ruleset_id')!r}, "
                 f"active expansions: {options.get('enabled_expansion_ids', [])!r}. "
-                "Use edition_id exactly as provided for every tool call. It identifies the "
-                "game, never the printing. Use ruleset_id for the printing. "
+                "Rule tools automatically scope to the bound game; pass printing IDs or "
+                "print codes only to ruleset_id/ruleset_ids. "
                 "Follow configured printing when present. For an explicit printing, set scope "
                 "on the FIRST rule tool. For comparisons retrieve all requested printings. "
                 "Read all linked exceptions, definitions, examples and applicable FAQ before "

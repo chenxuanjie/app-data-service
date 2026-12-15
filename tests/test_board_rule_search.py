@@ -391,3 +391,47 @@ def test_v2_resources_keep_their_expansion_scope(db, catalog, tmp_path, monkeypa
     for resource in edition["resources"]:
         assert client.get(resource["content_url"]).status_code == 200
         assert not resource["derived_from"]
+
+
+def test_rule_tools_resolve_postgres_printing_aliases_with_bound_edition(db, tmp_path):
+    import asyncio
+
+    from app_data_service.modules.board_game_agent import rule_agent
+
+    _, store, plan = prepare(tmp_path)
+    publish(db, plan, store)
+    tools = {item.name: item for item in rule_agent.create_rule_tools(db.runtime)}
+
+    async def scenario():
+        turn = {
+            "options": {
+                "edition_id": "first",
+                "ruleset_id": "first",
+                "answer_mode": "official_only",
+            },
+            "question": "first printing setup",
+            "evidence_namespace": "pg",
+        }
+        token = rule_agent.run_rules.set(turn)
+        try:
+            toc = await tools["get_rule_toc"].ainvoke({"ruleset_id": "first printing"})
+            assert toc["status"] == "succeeded"
+            assert {row["chunk_id"] for row in toc["data"]["sections"]} == {"base", "unknown"}
+
+            found = await tools["search_game_rules"].ainvoke(
+                {"query": "setup draw cards", "ruleset_ids": ["first printing"]}
+            )
+            assert found["status"] == "succeeded"
+            assert {row["chunkId"] for row in found["data"]["official_matches"]} == {
+                "base",
+                "unknown",
+            }
+
+            denied = await tools["search_game_rules"].ainvoke(
+                {"query": "setup", "ruleset_ids": ["second printing"]}
+            )
+            assert denied["code"] == "rule_scope_already_pinned"
+        finally:
+            rule_agent.run_rules.reset(token)
+
+    asyncio.run(scenario())

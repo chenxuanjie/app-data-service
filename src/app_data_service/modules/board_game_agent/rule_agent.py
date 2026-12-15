@@ -200,16 +200,46 @@ async def fetch_web_evidence(client, provider, game, query):
     return "".join(summary)[:5000], valid[:8]
 
 
+def _pop_requested_rulesets(filters):
+    requested = []
+    if "ruleset_ids" in filters:
+        requested.extend(filters.pop("ruleset_ids") or ())
+    if "ruleset_id" in filters:
+        if value := filters.pop("ruleset_id"):
+            requested.append(value)
+    return requested
+
+
 def create_rule_tools(engine, client=None):
-    async def read(operation, edition_id, args, *, filters=None, required=False):
+    async def same_rulesets(edition_id, revision, expected, requested):
+        if not expected:
+            return False
+        if {v.casefold() for v in requested} == {v.casefold() for v in expected}:
+            return True
+        if engine is None:
+            return False
+        canonical_expected = await asyncio.to_thread(
+            rules.resolve_rulesets, engine, edition_id, revision, expected
+        )
+        canonical_requested = await asyncio.to_thread(
+            rules.resolve_rulesets, engine, edition_id, revision, requested
+        )
+        return (
+            canonical_expected is not None
+            and canonical_requested is not None
+            and set(canonical_requested) == set(canonical_expected)
+        )
+
+    async def read(operation, args, *, filters=None, required=False):
         turn = run_rules.get()
         if not turn or turn.get("final") or turn.get("error"):
             return failed("rule_evidence_frozen")
         if required:
             turn["required"] = True
         options = turn["options"]
-        if not options.get("edition_id") or options["edition_id"] != edition_id:
-            return failed("rule_edition_out_of_scope", edition_id=options.get("edition_id"))
+        edition_id = options.get("edition_id")
+        if not edition_id:
+            return failed("rule_edition_out_of_scope", edition_id=None)
         scope = turn.get("scope")
         filters = {k: v for k, v in (filters or {}).items() if v is not None}
         if scope is None:
@@ -221,12 +251,10 @@ def create_rule_tools(engine, client=None):
                 turn["last_failure"] = str(error)
                 return failed(str(error), **error.context)
             preset = options.get("ruleset_id")
-            if preset and filters.get("ruleset_ids"):
-                if filters["ruleset_ids"] != [preset]:
+            if preset:
+                requested = _pop_requested_rulesets(filters)
+                if requested and not await same_rulesets(edition_id, revision, [preset], requested):
                     return failed("rule_scope_already_pinned")
-                filters.pop("ruleset_ids")
-            if preset and filters.get("ruleset_id", preset) != preset:
-                return failed("rule_scope_already_pinned")
             scope = {
                 "publication_revision": revision,
                 "edition_id": edition_id,
@@ -241,12 +269,26 @@ def create_rule_tools(engine, client=None):
                 },
                 **filters,
             }
-        elif any(
-            scope.get(k, rules.RuleQuery.model_fields[k].get_default(call_default_factory=True))
-            != v
-            for k, v in filters.items()
-        ):
-            return failed("rule_scope_already_pinned")
+        else:
+            requested = _pop_requested_rulesets(filters)
+            if requested:
+                pinned = [
+                    key
+                    for key in dict.fromkeys(
+                        group["ruleset_id"] for group in turn.get("groups", ())
+                    )
+                    if key != "unknown"
+                ]
+                if not await same_rulesets(
+                    edition_id, scope["publication_revision"], pinned, requested
+                ):
+                    return failed("rule_scope_already_pinned")
+            if any(
+                scope.get(k, rules.RuleQuery.model_fields[k].get_default(call_default_factory=True))
+                != v
+                for k, v in filters.items()
+            ):
+                return failed("rule_scope_already_pinned")
         try:
             query = rules.RuleQuery.model_validate(scope)
             if turn.get("ruleset_unavailable"):
@@ -294,14 +336,13 @@ def create_rule_tools(engine, client=None):
 
     @tool
     async def get_rule_toc(
-        edition_id: str,
         ruleset_id: str | None = None,
         query_expansion_ids: IDs | None = None,
         include_community: bool | None = None,
         intent: rules.Intent | None = None,
         excluded_expansion_ids: IDs | None = None,
     ) -> dict:
-        """Read published sections in the turn's game and scope before searching."""
+        """Read published sections for the bound game and scope before searching."""
         filters = {
             "ruleset_id": ruleset_id,
             "query_expansion_ids": query_expansion_ids,
@@ -309,11 +350,10 @@ def create_rule_tools(engine, client=None):
             "intent": intent,
             "excluded_expansion_ids": excluded_expansion_ids,
         }
-        return await read(rules.read_toc, edition_id, (), filters=filters)
+        return await read(rules.read_toc, (), filters=filters)
 
     @tool
     async def search_game_rules(
-        edition_id: str,
         query: Annotated[str, Field(min_length=1, max_length=1000)],
         ruleset_ids: IDs | None = None,
         query_expansion_ids: IDs | None = None,
@@ -322,7 +362,10 @@ def create_rule_tools(engine, client=None):
         intent: rules.Intent | None = None,
         excluded_expansion_ids: IDs | None = None,
     ) -> dict:
-        """Search published rule evidence. Set an intent from the user's actual request."""
+        """Search published rule evidence for the bound game.
+
+        Set an intent from the user's actual request.
+        """
         filters = {
             "ruleset_ids": ruleset_ids,
             "query_expansion_ids": query_expansion_ids,
@@ -331,12 +374,12 @@ def create_rule_tools(engine, client=None):
             "intent": intent,
             "excluded_expansion_ids": excluded_expansion_ids,
         }
-        return await read(rules.search, edition_id, (query,), filters=filters, required=True)
+        return await read(rules.search, (query,), filters=filters, required=True)
 
     @tool
-    async def read_rule_sections(edition_id: str, section_ids: Sections) -> dict:
-        """Read the exact section IDs in the already pinned rule scope."""
-        return await read(rules.read_sections, edition_id, (section_ids,), required=True)
+    async def read_rule_sections(section_ids: Sections) -> dict:
+        """Read the exact section IDs for the bound game in the already pinned rule scope."""
+        return await read(rules.read_sections, (section_ids,), required=True)
 
     @tool
     async def web_search_rules(game_title: str, query: str) -> dict:

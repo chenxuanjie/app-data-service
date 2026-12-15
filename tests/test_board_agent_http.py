@@ -495,7 +495,7 @@ def test_rule_confirmation_emits_only_adopted_evidence_and_guarded_text(monkeypa
         payload = json.loads(request.content)
         sent.append(payload)
         if len(sent) == 1:
-            return model_stream({"edition_id": "first", "query": "setup"}, tool="search_game_rules")
+            return model_stream({"query": "setup"}, tool="search_game_rules")
         if len(sent) == 2:
             tool_output = next(
                 item for item in payload["input"] if item["type"] == "function_call_output"
@@ -541,6 +541,9 @@ def test_rule_confirmation_emits_only_adopted_evidence_and_guarded_text(monkeypa
             assert status["usedEvidenceIds"] == evidence_ids and len(status["citations"]) == 1
         tool_names = {t["name"] for t in sent[0]["tools"]}
         assert ("web_search_rules" in tool_names) == (mode == "smart_supplement")
+        for tool in sent[0]["tools"]:
+            if tool["name"] in ("get_rule_toc", "search_game_rules", "read_rule_sections"):
+                assert "edition_id" not in tool["parameters"]["properties"]
         assert sent[0]["model"] == "gpt-6.1-terra" and sent[0]["service_tier"] == "fast"
         assert sent[0]["reasoning"]["effort"] == "medium"
         assert not sent[-1].get("tools")
@@ -556,7 +559,7 @@ def test_rule_confirmation_single_repair_and_no_results_on_failure(monkeypatch):
     monkeypatch.setattr(rule_search, "revalidate_citations", lambda *_: True)
     responses = iter(
         [
-            model_stream({"edition_id": "first", "query": "setup"}, tool="search_game_rules"),
+            model_stream({"query": "setup"}, tool="search_game_rules"),
             model_stream(
                 {"answer_status": "answered", "used_evidence_ids": ["E09"]},
                 tool="finalize_rule_evidence",
@@ -593,7 +596,7 @@ def test_rule_candidates_survive_client_interrupt_and_replay(monkeypatch):
         payload = json.loads(request.content)
         calls.append(payload)
         if len(calls) == 1:
-            return model_stream({"edition_id": "first", "query": "setup"}, tool="search_game_rules")
+            return model_stream({"query": "setup"}, tool="search_game_rules")
         if len(calls) == 2:
             selected.append(
                 next(
