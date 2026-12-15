@@ -140,9 +140,21 @@ def import_library(engine, plan, store, *, progress=None):
         )
         for table in m.DRAFT_TABLES:
             rows = [{"batch_id": batch, **row} for row in plan.rows[table.name]]
+            statement = table.insert()
+            if table is m.rule_chunks:
+                statement = statement.values(
+                    tsv_en=sa.func.to_tsvector(
+                        sa.literal_column("'english'::regconfig"),
+                        sa.bindparam("_search_document", type_=sa.Text),
+                    )
+                )
+                for row in rows:
+                    row["_search_document"] = " ".join(
+                        (row["title"], row["section_path"], row["content"], *row["search_tags"])
+                    )
             # Explicit, bounded groups avoid a huge multi-row statement.
             for offset in range(0, len(rows), 100):
-                c.execute(table.insert(), rows[offset : offset + 100])
+                c.execute(statement, rows[offset : offset + 100])
         for offset in range(0, len(plan.sources), 100):
             c.execute(
                 m.sources.insert(),
@@ -383,6 +395,33 @@ def detail(c, revision, row, locale):
         .all()
     )
     result["resources"] = [resource_data(r) for r in available]
+    result["expansions"] = [
+        {
+            **dict(expansion),
+            "resources": [
+                resource["id"]
+                for resource in result["resources"]
+                if resource["expansion_id"] == expansion["expansion_id"]
+            ],
+        }
+        for expansion in c.execute(
+            sa.select(
+                m.expansions.c.expansion_id,
+                m.expansions.c.kind,
+                m.expansions.c.titles,
+                m.expansions.c.aliases,
+                m.expansions.c.bgg_id,
+                m.expansions.c.release_year,
+                m.expansions.c.compatible_rulesets,
+                m.expansions.c.requires,
+                m.expansions.c.incompatible_with,
+                m.expansions.c.status,
+                m.expansions.c.linked_edition_id,
+            )
+            .where(m.expansions.c.batch_id == batch, m.expansions.c.edition_id == key)
+            .order_by(m.expansions.c.sort_order, m.expansions.c.expansion_id)
+        ).mappings()
+    ]
     visible = {r["id"] for r in available}
     relations = (
         c.execute(
@@ -395,7 +434,13 @@ def detail(c, revision, row, locale):
     )
     for resource in result["resources"]:
         resource["derived_from"] = [
-            r["source_reference"] for r in relations if r["resource_id"] == resource["id"]
+            r["source_reference"]
+            for r in relations
+            if r["resource_id"] == resource["id"]
+            and (
+                not r["source_reference"].startswith(resource["edition_id"] + ":source:")
+                or r["resolved_source_id"] in visible
+            )
         ]
     bindings = (
         c.execute(

@@ -6,10 +6,10 @@ import logging
 import math
 import os
 import re
-from base64 import b64decode
-from binascii import Error as InvalidBase64
 from contextlib import aclosing, asynccontextmanager
+from copy import deepcopy
 from dataclasses import dataclass, field
+from secrets import token_hex
 from time import monotonic, time
 from typing import Literal
 
@@ -24,11 +24,15 @@ from ag_ui.core import (
     TextMessageContentEvent,
     TextMessageEndEvent,
     TextMessageStartEvent,
+    ToolCallEndEvent,
+    ToolCallResultEvent,
+    ToolCallStartEvent,
     UserMessage,
 )
 from ag_ui.encoder import EventEncoder
 from ag_ui_langgraph import LangGraphAgent
 from fastapi import HTTPException, Response
+from langchain_core.messages import AIMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langsmith import tracing_context
 from psycopg import Error as PostgresError
@@ -50,10 +54,11 @@ from .agent_runtime import (
     RUN_TIMEOUT_SECONDS,
     build_agent,
     loomex_model,
-    run_files,
     run_stop,
 )
 from .loomex import AGENT_MODELS
+from .rule_agent import FINALIZE, run_rules
+from .rule_search import AnswerMode
 
 logger = logging.getLogger(__name__)
 ID = re.compile(r"[A-Za-z0-9_-]{1,96}")
@@ -66,22 +71,17 @@ MAX_TURNS_PER_THREAD = 32
 MAX_RESUMES_PER_TURN = 8
 
 
-class RuleFile(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    filename: str = Field(min_length=1, max_length=200, pattern=r"^[^/\\]+\.pdf$")
-    data: str = Field(min_length=8, max_length=376_000)
-
-
 class RunOptions(BaseModel):
     model_config = ConfigDict(extra="forbid")
     model: str | None = None
     effort: Literal["none", "low", "medium", "high", "xhigh", "max"] | None = None
     tier: Literal["fast", "default"] | None = None
-    knowledge_only: bool = False
-    game: str | None = Field(default=None, max_length=200)
-    indexed_context: str | None = Field(default=None, max_length=48_000)
+    answer_mode: AnswerMode = "official_only"
+    edition_id: str | None = Field(default=None, min_length=1, max_length=80)
+    ruleset_id: str | None = Field(default=None, min_length=1, max_length=120)
+    enabled_expansion_ids: list[str] = Field(default_factory=list, max_length=16)
+    configuration_version: int = Field(default=0, ge=0)
     transient: bool = False
-    rule_files: list[RuleFile] = Field(default_factory=list, max_length=4)
 
 
 class AgentInput(RunAgentInput):
@@ -117,6 +117,7 @@ class Thread:
     finished_receipt: dict | None = None
     partial_text: str = ""
     evidence: list = field(default_factory=list)
+    rule_turn: dict = field(default_factory=dict)
     cancelled: bool = False
 
     def snapshot(self):
@@ -143,6 +144,7 @@ class Thread:
             "finished_receipt": self.finished_receipt,
             "partial_text": self.partial_text,
             "evidence": self.evidence,
+            "rule_turn": deepcopy(self.rule_turn),
             "cancelled": self.cancelled,
         }
 
@@ -174,6 +176,7 @@ class Thread:
             or not math.isfinite(thread.expires)
             or type(thread.resumes) is not int
             or not isinstance(thread.evidence, list)
+            or not isinstance(thread.rule_turn, dict)
         ):
             raise ValueError("agent_checkpoint_fields")
         return thread
@@ -198,25 +201,13 @@ def _validate(body):
     if body.options and (
         body.resume
         or (
-            body.options.indexed_context is not None
-            and (not body.options.transient or bool(body.tools))
+            not body.options.edition_id
+            and (body.options.ruleset_id or body.options.enabled_expansion_ids)
         )
-        or (body.options.rule_files and not body.options.indexed_context)
         or (body.options.model is not None and body.options.model not in AGENT_MODELS)
         or (body.options.model in {"gpt-6-astra", "gpt-6.1-sol"} and body.options.effort == "none")
     ):
         raise HTTPException(422, "unsupported_agent_options")
-    if body.options and body.options.rule_files:
-        try:
-            if sum(len(file.data) for file in body.options.rule_files) > 376_000:
-                raise ValueError
-            if any(
-                not b64decode(file.data, validate=True).startswith(b"%PDF-")
-                for file in body.options.rule_files
-            ):
-                raise ValueError
-        except (InvalidBase64, ValueError):
-            raise HTTPException(422, "invalid_rule_files") from None
     if body.state or body.context or body.forwarded_props or body.parent_run_id:
         raise HTTPException(422, "unsupported_agent_input")
     names = [tool.name for tool in body.tools or ()]
@@ -349,6 +340,7 @@ class AgentService:
             loomex_model(client),
             checkpointer=self.saver,
             client_tools=True,
+            web_client=client,
         )
 
     @asynccontextmanager
@@ -377,6 +369,7 @@ class AgentService:
         thread.receipt = None
         thread.partial_text = ""
         thread.evidence = []
+        thread.rule_turn = {}
         await self._abandon(thread_id, thread)
 
     async def _close_thread(self, thread_id, thread):
@@ -387,6 +380,7 @@ class AgentService:
         thread.result = thread.receipt = thread.finished_receipt = None
         thread.partial_text = ""
         thread.evidence = []
+        thread.rule_turn = {}
         thread.touched = time()
         await self._save(thread_id, thread)
         await self.saver.adelete_thread(thread_id)
@@ -475,11 +469,7 @@ class AgentService:
             thread.turn = body.messages[0].id
             thread.messages.add(thread.turn)
             thread.client_tool_names = [tool.name for tool in body.tools or ()]
-            thread.options = (
-                body.options.model_dump(exclude_none=True, exclude={"rule_files"})
-                if body.options
-                else {}
-            )
+            thread.options = body.options.model_dump(exclude_none=True) if body.options else {}
             thread.resumes = 0
             thread.result = None
             thread.receipt = None
@@ -487,26 +477,18 @@ class AgentService:
             thread.partial_text = ""
             thread.evidence = []
             thread.evidence_error = None
+            thread.rule_turn = (
+                {
+                    "options": deepcopy(thread.options),
+                    "question": body.messages[0].content,
+                    "evidence_namespace": token_hex(5),
+                }
+                if thread.options.get("edition_id")
+                else {}
+            )
         elif thread.receipt is None:
             thread.resumes += 1
             thread.receipt = receipt
-            if (receipt.get("payload") or {}).get("code") == "ruleset_unavailable":
-                thread.evidence_error = "ruleset_unavailable"
-            if (receipt.get("payload") or {}).get("code") == "rule_evidence":
-                data = receipt["payload"].get("data") or {}
-                matches = data.get("matches")
-                thread.evidence = (
-                    [
-                        citation
-                        for match in matches
-                        if isinstance(match, dict)
-                        if isinstance(match.get("citations"), list)
-                        for citation in match["citations"]
-                        if isinstance(citation, dict)
-                    ][:24]
-                    if isinstance(matches, list)
-                    else []
-                )
         try:
             await self._save(body.thread_id, thread)
         except (PostgresError, PoolTimeout, OSError):
@@ -528,7 +510,11 @@ class AgentService:
             }
         )
         checkpoint = thread.paused_checkpoint if body.resume else thread.committed_checkpoint
-        configurable = {"client_tool_names": client_tools, "run_options": thread.options}
+        configurable = {
+            "client_tool_names": client_tools,
+            "run_options": thread.options,
+            "thread_id": body.thread_id,
+        }
         if checkpoint:
             configurable["checkpoint_id"] = checkpoint
         adapter = BoardGraphAdapter(
@@ -556,9 +542,9 @@ class AgentService:
             first_text_ms = None
             first_event_ms = None
             stop_token = run_stop.set(model_stop)
-            files_token = run_files.set(
-                tuple(file.model_dump() for file in body.options.rule_files) if body.options else ()
-            )
+            # Work on a copy. Only a committed terminal outcome publishes it.
+            turn = deepcopy(thread.rule_turn) if thread.rule_turn else None
+            rules_token = run_rules.set(turn)
             try:
                 # Keep the deadline and tracing scopes inside the streaming
                 # task. Starlette writes each yielded event before the next one.
@@ -572,6 +558,11 @@ class AgentService:
                                 if first_event_ms is None:
                                     first_event_ms = round((monotonic() - started) * 1000)
                                 sent_start |= isinstance(event, RunStartedEvent)
+                                if turn is not None and (
+                                    event.type.value.startswith(("TEXT_MESSAGE_", "REASONING_"))
+                                    or event.type in ("MESSAGES_SNAPSHOT", "RAW")
+                                ):
+                                    continue
                                 if event.type == "TEXT_MESSAGE_CONTENT":
                                     if first_text_ms is None:
                                         first_text_ms = round((monotonic() - started) * 1000)
@@ -593,6 +584,16 @@ class AgentService:
                             {"configurable": {"thread_id": body.thread_id}}
                         )
                         checkpoint_id = state.config["configurable"]["checkpoint_id"]
+                        scoped_answer = ""
+                        if turn is not None and not paused_outcome:
+                            messages = state.checkpoint["channel_values"]["messages"]
+                            last = messages[-1]
+                            if isinstance(last, AIMessage) and not last.tool_calls:
+                                scoped_answer = last.text
+                            if turn.get("required") and not turn.get("final"):
+                                turn["error"] = turn.get("error", "rule_evidence_validation_failed")
+                                scoped_answer = "规则依据校验失败，暂时无法给出裁定。"
+                            text.append(scoped_answer)
                         async with self.lock:
                             if thread.stop.is_set():
                                 return
@@ -604,6 +605,13 @@ class AgentService:
                             thread.finished_receipt = thread.receipt
                             thread.receipt = None
                             thread.partial_text += "".join(text)
+                            confirmed = (turn or {}).get("final") if not paused_outcome else None
+                            if turn is not None:
+                                thread.rule_turn = turn if paused_outcome else {}
+                                thread.evidence_error = turn.get("error") or turn.get(
+                                    "last_failure"
+                                )
+                                thread.evidence = (confirmed or {}).get("citations", [])
                             if len(thread.partial_text) > 65536:
                                 thread.partial_text = thread.partial_text[:65536]
                             if paused_outcome:
@@ -625,6 +633,12 @@ class AgentService:
                                     "state": "completed",
                                     "messageId": thread.turn,
                                     "text": thread.partial_text,
+                                    "answerStatus": (confirmed or {}).get("answerStatus"),
+                                    "finalizeCallId": (turn or {}).get("finalize_call_id"),
+                                    "publicationRevision": (confirmed or {}).get(
+                                        "publicationRevision"
+                                    ),
+                                    "usedEvidenceIds": (confirmed or {}).get("usedEvidenceIds", []),
                                     "citations": thread.evidence,
                                     "evidenceError": thread.evidence_error,
                                 }
@@ -641,6 +655,15 @@ class AgentService:
                             async with self.lock:
                                 await self._remove_thread(body.thread_id)
                         status = "ok"
+                        if scoped_answer:
+                            message_id = f"{body.run_id}-answer"
+                            yield encoder.encode(
+                                TextMessageStartEvent(message_id=message_id, role="assistant")
+                            )
+                            yield encoder.encode(
+                                TextMessageContentEvent(message_id=message_id, delta=scoped_answer)
+                            )
+                            yield encoder.encode(TextMessageEndEvent(message_id=message_id))
                         yield encoder.encode(terminal)
                         return
                 status = "agent_run_failed"
@@ -652,7 +675,7 @@ class AgentService:
                 logger.warning("board_agent stream_error=%s", type(error).__name__)
             finally:
                 run_stop.reset(stop_token)
-                run_files.reset(files_token)
+                run_rules.reset(rules_token)
                 logger.info(
                     "board_agent run_id=%s thread_id=%s status=%s elapsed_ms=%d"
                     " first_event_ms=%s first_text_ms=%s",
@@ -690,6 +713,35 @@ class AgentService:
 
         async def events():
             yield encoder.encode(RunStartedEvent(thread_id=body.thread_id, run_id=body.run_id))
+            if call_id := result.get("finalizeCallId"):
+                receipt = {
+                    "status": "succeeded",
+                    "code": "rule_evidence_finalized",
+                    "data": {
+                        key: result[key]
+                        for key in (
+                            "answerStatus",
+                            "publicationRevision",
+                            "usedEvidenceIds",
+                            "citations",
+                        )
+                    },
+                }
+                yield encoder.encode(
+                    ToolCallStartEvent(
+                        tool_call_id=call_id,
+                        tool_call_name=FINALIZE,
+                    )
+                )
+                yield encoder.encode(ToolCallEndEvent(tool_call_id=call_id))
+                yield encoder.encode(
+                    ToolCallResultEvent(
+                        message_id=f"{message_id}-evidence",
+                        role="tool",
+                        tool_call_id=call_id,
+                        content=json.dumps(receipt, ensure_ascii=False),
+                    )
+                )
             if result["text"]:
                 yield encoder.encode(TextMessageStartEvent(message_id=message_id, role="assistant"))
                 yield encoder.encode(

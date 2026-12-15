@@ -312,7 +312,7 @@ class LibraryPlan:
         return digest
 
 
-def plan_library(source, selected=None, *, sql_file_max=DEFAULT_SQL_FILE_MAX):
+def plan_library(source, selected=None, *, sql_file_max=DEFAULT_SQL_FILE_MAX, compiler=None):
     original = Path(source)
     if original.is_symlink() or getattr(original, "is_junction", lambda: False)():
         raise ValueError("linked_source_root")
@@ -322,6 +322,14 @@ def plan_library(source, selected=None, *, sql_file_max=DEFAULT_SQL_FILE_MAX):
     if type(sql_file_max) is not int or not 0 <= sql_file_max <= 16 * 1024 * 1024:
         raise ValueError("sql_file_max_must_be_between_0_and_16_mib")
     plan = LibraryPlan(source, sql_file_max=sql_file_max)
+    if (source / "games").is_dir() and not (source / "assets/catalog.json").exists():
+        from .library_v2_import import load_v2
+
+        try:
+            return load_v2(plan, set(selected or ()), compiler)
+        except (OSError, ValueError) as error:
+            plan.errors.append(_input_error(error))
+            return plan
     try:
         catalog = plan.json_source("assets/catalog.json")
         known(catalog, {"version", "games"}, "catalog", plan)

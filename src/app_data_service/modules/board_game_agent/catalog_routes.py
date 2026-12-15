@@ -431,6 +431,7 @@ def install(router, runtime):
         resource_id: str,
         request: Request,
         version: str | None = Query(default=None, pattern="^[a-f0-9]{64}$"),
+        publication_revision: int | None = Query(default=None, ge=0),
     ):
         with _snapshot(runtime.engine) as (c, current):
             resource = (
@@ -453,17 +454,22 @@ def install(router, runtime):
             digest = version or resource["file_sha256"]
             # A pinned historical file remains readable only while the same public
             # resource is currently enabled. A draft or withdrawn resource cannot leak.
-            historical = (
-                c.execute(
-                    sa.select(m.resources)
-                    .where(
-                        m.resources.c.id == resource_id,
-                        m.resources.c.edition_id == resource["edition_id"],
-                        m.resources.c.file_sha256 == digest,
-                    )
-                    .order_by(m.resources.c.batch_id)
-                    .limit(1)
+            history = sa.select(m.resources).where(
+                m.resources.c.id == resource_id,
+                m.resources.c.edition_id == resource["edition_id"],
+                m.resources.c.file_sha256 == digest,
+            )
+            if publication_revision is not None:
+                history = history.join(
+                    m.entries,
+                    sa.and_(
+                        m.entries.c.revision == publication_revision,
+                        m.entries.c.batch_id == m.resources.c.batch_id,
+                        m.entries.c.edition_id == m.resources.c.edition_id,
+                    ),
                 )
+            historical = (
+                c.execute(history.order_by(m.resources.c.batch_id).limit(1))
                 .mappings()
                 .one_or_none()
             )
