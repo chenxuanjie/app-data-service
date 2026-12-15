@@ -164,6 +164,8 @@ def test_rule_tools_bind_edition_from_turn_and_reject_unbound_context(monkeypatc
     tools = {item.name: item for item in rule_agent.create_rule_tools(None)}
     for name in ("get_rule_toc", "search_game_rules", "read_rule_sections"):
         assert "edition_id" not in tools[name].args_schema.model_json_schema()["properties"]
+    assert "before searching" not in tools["get_rule_toc"].description.lower()
+    assert "primary" in tools["search_game_rules"].description.lower()
 
     async def scenario():
         unbound = {"options": {"answer_mode": "official_only"}, "question": "setup"}

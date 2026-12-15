@@ -434,7 +434,11 @@ def create_rule_tools(engine, client=None):
         intent: rules.Intent | None = None,
         excluded_expansion_ids: IDs | None = None,
     ) -> dict:
-        """Read published sections for the bound game and scope before searching."""
+        """Fallback list of published section IDs for the bound game.
+
+        Call only if search_game_rules misses a needed section or the user asks
+        for the overall rulebook structure.
+        """
         filters = {
             "ruleset_id": ruleset_id,
             "query_expansion_ids": query_expansion_ids,
@@ -454,9 +458,10 @@ def create_rule_tools(engine, client=None):
         intent: rules.Intent | None = None,
         excluded_expansion_ids: IDs | None = None,
     ) -> dict:
-        """Search published rule evidence for the bound game.
+        """Primary rule lookup for the bound game.
 
-        Set an intent from the user's actual request.
+        Returns official rules, companion clauses, and (when allowed by mode)
+        designer/community rulings. Set an intent from the user's actual request.
         """
         filters = {
             "ruleset_ids": ruleset_ids,
