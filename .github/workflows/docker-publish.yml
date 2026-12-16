@@ -123,9 +123,26 @@ jobs:
         run: |
           set -euo pipefail
           docker tag "$BUILD_IMAGE" "$CHANNEL_IMAGE"
-          docker push "$CHANNEL_IMAGE" | tee "$RUNNER_TEMP/api-docker-push.log"
+          pushed=false
+          for attempt in 1 2 3; do
+            if docker push "$CHANNEL_IMAGE" | tee "$RUNNER_TEMP/api-docker-push.log"; then
+              pushed=true
+              break
+            fi
+            echo "GHCR push attempt $attempt failed; retrying..." >&2
+            sleep 5
+          done
+          test "$pushed" = true
           push_digest=$(sed -n 's/.*digest: \(sha256:[0-9a-f]\{64\}\).*/\1/p' "$RUNNER_TEMP/api-docker-push.log" | tail -n 1)
-          channel_digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$CHANNEL_IMAGE")
+          channel_digest=""
+          for attempt in 1 2 3; do
+            channel_digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$CHANNEL_IMAGE" || true)
+            if [[ -n "$channel_digest" ]] && { [[ -z "$push_digest" ]] || [[ "$channel_digest" == "$push_digest" ]]; }; then
+              break
+            fi
+            echo "Waiting for GHCR channel digest match (attempt $attempt)..." >&2
+            sleep 3
+          done
           test -n "$channel_digest"
           if [[ -n "$push_digest" && "$channel_digest" != "$push_digest" ]]; then
             echo "The NAS channel refers to $channel_digest instead of $push_digest." >&2
