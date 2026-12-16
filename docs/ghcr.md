@@ -4,21 +4,18 @@
 自有 API 镜像：`ghcr.io/chenxuanjie/app-data-service:nas`，目标架构 `linux/amd64`。GHCR 的唯一发布标签为 `:nas`。
 PostgreSQL 与 PowerSync 继续使用配套 Compose 中已固定的上游版本。
 
-## 自动构建
+## 自动构建与发布
 
-`.github/workflows/docker-publish.yml` 在 main、develop、feature、release、hotfix
-分支推送和 PR 时执行构建验证。发布须在 Actions 中显式选择 `publish-nas`，
-或推送匹配 `pyproject.toml` 的附注标签 `api-nas-v<版本>`。
-完整业务测试通过独立的开发检查运行。
+`.github/workflows/docker-publish.yml` 已对齐统一 GHCR 发布流程：
 
-工作流使用 GitHub 自动提供的 `GITHUB_TOKEN`，只声明 contents: read、packages: write，
-不需要单独保存 GHCR 发布密码。首次运行前确认仓库 Settings → Actions → General
-已启用 Actions，并允许本工作流使用的 GitHub/Docker 官方 actions。
+- **触发方式**：任意分支推送（忽略 `**/*.md`、`tests/**`、`docs/**`）、推送 `api-nas-v*` 标签、Pull Request（`main` / `develop`），或手动触发 `workflow_dispatch`。
+- **模式与默认行为**：`workflow_dispatch` 统一为 `publish-nas`（默认）和 `build`（仅构建校验不推送）。任意分支推送与 `api-nas-v*` 标签推送默认走 `publish-nas`；Pull Request 始终走 `build`，绝不推送 `:nas`。除 PR 与手动 `build` 外，所有发布任务共享 `api-image-nas` 并发组，防止并发覆盖。
+- **构建、推送前校验与交付附件**：先使用 `Dockerfile` 首行固定 digest 的 Python 3.14.2 基础镜像按 `requirements-runtime.lock` 下载离线 wheel，再构建本地 `linux/amd64` 镜像（`load: true, push: false, provenance: false`），并由 `tools/ghcr_metadata.py verify` 执行推送前容器冒烟校验（平台架构、OCI 标签、非 root 用户 `10001:10001`、数据目录可写、无测试/本地文件泄漏、关键依赖与 FastAPI 模块导入、Alembic 单 head、`app-data`/`board-agent` CLI 与缺失迁移 URL 快速失败）。校验通过后在 `publish-nas` 模式下推送 `ghcr.io/chenxuanjie/app-data-service:nas`，核对远端 manifest digest，写入 Step Summary，并上传含 `release.json`、`validation.json`、`checksums.sha256` 的 `api-ghcr-deployment` 附件。
+- **业务测试边界**：完整 PostgreSQL 业务回归仍通过独立的本地 `tools/run_checks.py` 运行。
 
-Dockerfile 固定 Python 3.14.2 基础镜像的 digest。工作流使用同一基础镜像按
-`requirements-runtime.lock` 下载 wheel，再离线构建。镜像分层独立存放运行依赖、应用包、
-版本及 Alembic 配置、数据库迁移。构建时生成的文件时间戳固定，减少独立构建之间的层摘要变化。
-BuildKit 缓存存于 Actions，NAS 拉取时按层摘要复用本机已有的数据。
+工作流使用 GitHub 自动提供的 `GITHUB_TOKEN`，只声明 `contents: read`、`packages: write`，不需要单独保存 GHCR 发布密码；第三方 Action 均固定 40 位 commit SHA 且 checkout 禁用凭据持久化。首次运行前确认仓库 Settings → Actions → General 已启用 Actions，并允许本工作流使用的 GitHub/Docker 官方 actions。
+
+Dockerfile 固定 Python 3.14.2 基础镜像的 digest，并按运行依赖、应用包、版本/Alembic 配置、数据库迁移四组通过 `COPY --link` 分层。BuildKit 缓存存于 Actions（`scope=api-linux-amd64`），NAS 拉取时按层摘要复用本机已有依赖层。
 
 首次切换到此布局会拉取新的依赖层。后续只改 Python 源码时，通常只需下载应用包层及镜像元数据。
 升级 Python 基础镜像、依赖锁或修改迁移时，相应层会更新。基础镜像安全更新通过审查后显式更新 digest。
