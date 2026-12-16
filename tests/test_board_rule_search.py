@@ -630,20 +630,17 @@ def test_precompiled_v2_bundle_imports_without_compiler_and_retires_legacy_editi
     assert any(err["code"] == "library_v2_bundle_file_mismatch" for err in tampered_plan.errors)
     rule_copy.write_bytes(rule_md)
 
-    # 4. Run one-shot auto import (same flow as NAS fixed directory) against real PostgreSQL.
-    outcome = catalog_startup.run_import(
-        db.migrator, bundle_dir, store, import_id="v39-modern-art-bundle", log=lambda *_, **__: None
-    )
+    # 4. Run one-shot auto import without import_id (bundle.json defaults to auto hash mode).
+    outcome = catalog_startup.run_import(db.migrator, bundle_dir, store, log=lambda *_, **__: None)
     assert outcome["status"] == "completed"
+    assert outcome["import_id"].startswith("auto-")
     assert outcome["retired_editions"] == ["modern_art"]
     new_revision = outcome["revision"]
     assert new_revision > prev_revision
 
-    # Idempotent rerun skips cleanly.
-    repeat = catalog_startup.run_import(
-        db.migrator, bundle_dir, store, import_id="v39-modern-art-bundle", log=lambda *_, **__: None
-    )
-    assert repeat["status"] == "already_completed"
+    # Unchanged bundle rerun skips automatically as already_up_to_date without changing any ID.
+    repeat = catalog_startup.run_import(db.migrator, bundle_dir, store, log=lambda *_, **__: None)
+    assert repeat["status"] == "already_up_to_date"
     assert repeat["revision"] == new_revision
 
     # 5. Verify catalog, changes feed, and live rule search.
@@ -673,6 +670,30 @@ def test_precompiled_v2_bundle_imports_without_compiler_and_retires_legacy_editi
     )
     assert [row["chunkId"] for row in found["official_matches"]] == ["auction.double"]
     assert found["citations"][0]["page"] == 3
+
+    # 6. Updated bundle auto-migrates on next invocation without touching import_id;
+    # rolling back to the original bundle also auto-migrates cleanly.
+    updated_record = json.loads(json.dumps(compiled_record))
+    updated_record["chunks"]["auction.double"]["content"] = (
+        "The new auctioneer keeps proceeds, or splits with the optional variant."
+    )
+    monkeypatch.setattr(library_v2_import, "_compile", lambda *_: updated_record)
+    bundle_v2 = tmp_path / "nas_bundle_v2"
+    library_v2_import.compile_v2_bundle(v2_src, bundle_v2, selected=["modern-art"])
+    monkeypatch.setattr(
+        library_v2_import,
+        "_compile",
+        lambda *_: (_ for _ in ()).throw(AssertionError("compiler must not run for bundle")),
+    )
+    migrated = catalog_startup.run_import(db.migrator, bundle_v2, store, log=lambda *_, **__: None)
+    assert migrated["status"] == "completed"
+    assert migrated["revision"] > new_revision
+
+    rolled_back = catalog_startup.run_import(
+        db.migrator, bundle_dir, store, log=lambda *_, **__: None
+    )
+    assert rolled_back["status"] == "completed"
+    assert rolled_back["revision"] > migrated["revision"]
 
 
 def test_publish_library_retire_editions_guards(db, tmp_path):

@@ -20,20 +20,21 @@ app-data board-compile-library `
   --retire-editions modern_art
 ```
 
-将 `<预编译导入包目录>` 复制到 NAS 目录后，直接使用线上 `ghcr.io/chenxuanjie/app-data-service:nas` 镜像即可执行导入发布，**NAS 侧不需要 `bga_lib.py`、`PyYAML`、`Pillow` 或 `pdfinfo`**。后端会逐文件校验 `bundle.json` 中登记的 SHA-256，并在同一原子发布事务中按 `retire_editions` 平滑退役旧下划线 `edition_id`（保留历史批次、收藏/投票/评论与其余存量桌游，并向客户端发出 `unpublish` + `upsert` 变更）：
+将 `<预编译导入包目录>` 复制到 NAS 固定目录后，直接使用线上 `ghcr.io/chenxuanjie/app-data-service:nas` 镜像即可执行导入发布，**NAS 侧不需要 `bga_lib.py`、`PyYAML`、`Pillow` 或 `pdfinfo`，也无需手动改 `APP_DATA_BOARD_LIBRARY_IMPORT_ID`**。检测到 `bundle.json` 时会自动按内容指纹（`auto-<source_hash>`）判断：内容有变化（含新增、更新或回退）即自动校验并原子热切上线，内容未变化则直接返回 `already_up_to_date` 跳过。后端会逐文件校验 `bundle.json` 中登记的 SHA-256，并在同一原子发布事务中按 `retire_editions` 平滑退役旧下划线 `edition_id`（保留历史批次、收藏/投票/评论与其余存量桌游，并向客户端发出 `unpublish` + `upsert` 变更）：
 
 ```bash
 docker run --rm \
   --network postgresql-database_default \
-  -v <NAS预编译导入包目录>:/import/board-library:ro \
+  -v <NAS固定导入包目录>:/import/board-library:ro \
   -v <实际资料卷名>:/data/board-library \
   -e APP_DATA_DATABASE_URL='<migrator 维护连接>' \
   -e APP_DATA_BOARD_LIBRARY_SOURCE=/import/board-library \
   -e APP_DATA_BOARD_LIBRARY_STORE=/data/board-library \
-  -e APP_DATA_BOARD_LIBRARY_IMPORT_ID=v39-2026-12-16 \
   ghcr.io/chenxuanjie/app-data-service:nas \
   app-data board-auto-import-library
 ```
+
+该固定命令可直接保存为群晖任务计划脚本：以后每次把新预编译包覆盖到同一 NAS 目录后点一次“运行”即可自动迁移。
 
 ### 路径二：开发机直连即时编译导入
 
