@@ -15,7 +15,7 @@ PostgreSQL 与 PowerSync 继续使用配套 Compose 中已固定的上游版本�
 
 工作流使用 GitHub 自动提供的 `GITHUB_TOKEN`，只声明 `contents: read`、`packages: write`，不需要单独保存 GHCR 发布密码；第三方 Action 均固定 40 位 commit SHA 且 checkout 禁用凭据持久化。首次运行前确认仓库 Settings → Actions → General 已启用 Actions，并允许本工作流使用的 GitHub/Docker 官方 actions。
 
-Dockerfile 固定 Python 3.14.2 基础镜像的 digest，并按运行依赖、应用包、版本/Alembic 配置、数据库迁移四组通过 `COPY --link` 分层。BuildKit 缓存存于 Actions（`scope=api-linux-amd64`），NAS 拉取时按层摘要复用本机已有依赖层。
+Dockerfile 固定 Python 3.14.2 基础镜像的 digest，并按运行依赖、应用包、版本/Alembic 配置、数据库迁移四组通过 `COPY --link` 分层；其中运行依赖层在安装完成后统一归零文件与目录修改时间，避免 Actions 缓存过期后重建导致 NAS 重复拉取依赖层，工作流也按基础镜像与 `requirements-runtime.lock` 缓存离线 `.docker-wheels`。BuildKit 缓存存于 Actions（`scope=api-linux-amd64`），NAS 拉取时按层摘要复用本机已有依赖层。
 
 首次切换到此布局会拉取新的依赖层。后续只改 Python 源码时，通常只需下载应用包层及镜像元数据。
 升级 Python 基础镜像、依赖锁或修改迁移时，相应层会更新。基础镜像安全更新通过审查后显式更新 digest。

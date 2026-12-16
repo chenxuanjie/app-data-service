@@ -201,3 +201,20 @@ def test_docker_publish_workflow_matches_unified_nas_contract():
     assert names.index("Verify the built API image before publishing") < names.index(
         "Publish verified NAS channel image"
     )
+    cache_step = next(
+        step for step in steps if step["name"] == "Restore locked Linux Python wheels cache"
+    )
+    assert cache_step["with"]["path"] == ".docker-wheels"
+    assert "requirements-runtime.lock" in cache_step["with"]["key"]
+    assert "base_image_key" in cache_step["with"]["key"]
+    wheels_step = next(
+        step for step in steps if step["name"] == "Prepare locked Linux Python wheels"
+    )
+    assert wheels_step["if"] == "steps.wheels-cache.outputs.cache-hit != 'true'"
+
+
+def test_dockerfile_stabilizes_dependency_layer_timestamps():
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert "--prefix=/install/usr/local" in dockerfile
+    assert "find /install -depth -exec touch -h -d @0 {} +" in dockerfile
+    assert "COPY --link --from=dependencies /install/ /" in dockerfile

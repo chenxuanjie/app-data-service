@@ -48,18 +48,31 @@ jobs:
           revision=$(git rev-parse HEAD)
           test "$revision" = "$GITHUB_SHA"
           if [[ -n "$EXPECTED_COMMIT" ]]; then test "$revision" = "$EXPECTED_COMMIT"; fi
-          python3 tools/ghcr_metadata.py select
-
-      - name: Prepare locked Linux Python wheels
-        run: |
-          set -euo pipefail
-          mkdir -p .docker-wheels
           base_image="$(awk 'NR == 1 && $1 == "FROM" { print $2 }' Dockerfile)"
           test -n "$base_image"
+          base_image_key="$(printf '%s' "$base_image" | sha256sum | cut -c1-16)"
+          printf 'base_image=%s\nbase_image_key=%s\n' "$base_image" "$base_image_key" >> "$GITHUB_OUTPUT"
+          python3 tools/ghcr_metadata.py select
+
+      - name: Restore locked Linux Python wheels cache
+        id: wheels-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: .docker-wheels
+          key: api-wheels-linux-amd64-${{ steps.image.outputs.base_image_key }}-${{ hashFiles('requirements-runtime.lock') }}
+
+      - name: Prepare locked Linux Python wheels
+        if: steps.wheels-cache.outputs.cache-hit != 'true'
+        env:
+          BASE_IMAGE: ${{ steps.image.outputs.base_image }}
+        run: |
+          set -euo pipefail
+          rm -rf .docker-wheels
+          mkdir -p .docker-wheels
           docker run --rm --user "$(id -u):$(id -g)" \
             --env HOME=/tmp \
             --volume "$PWD:/workspace" --workdir /workspace \
-            "$base_image" \
+            "$BASE_IMAGE" \
             python -m pip download --disable-pip-version-check \
               --only-binary=:all: --no-deps \
               --timeout 120 --retries 5 \

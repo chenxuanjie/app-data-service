@@ -7,7 +7,9 @@ FROM base AS dependencies
 RUN --mount=type=bind,source=.docker-wheels,target=/wheels,readonly \
     --mount=type=bind,source=requirements-runtime.lock,target=/tmp/requirements.lock,readonly \
     python -m pip install --no-cache-dir --no-compile --no-index \
-        --find-links=/wheels --prefix=/install -r /tmp/requirements.lock
+        --find-links=/wheels --prefix=/install/usr/local -r /tmp/requirements.lock \
+    && chmod 0755 /install /install/usr /install/usr/local \
+    && find /install -depth -exec touch -h -d @0 {} +
 
 FROM base AS application
 RUN --mount=type=bind,source=.docker-wheels,target=/wheels,readonly \
@@ -20,7 +22,7 @@ FROM base AS runtime
 RUN useradd --uid 10001 --no-create-home appdata \
     && mkdir -p /data/board-library /data/app-releases \
     && chown 10001:10001 /data/board-library /data/app-releases
-COPY --link --from=dependencies /install/ /usr/local/
+COPY --link --from=dependencies /install/ /
 COPY --link --from=application /install/ /usr/local/
 COPY --link pyproject.toml alembic.ini ./
 COPY --link migrations ./migrations
