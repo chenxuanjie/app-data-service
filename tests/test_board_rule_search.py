@@ -435,3 +435,262 @@ def test_rule_tools_resolve_postgres_printing_aliases_with_bound_edition(db, tmp
             rule_agent.run_rules.reset(token)
 
     asyncio.run(scenario())
+
+
+def test_precompiled_v2_bundle_imports_without_compiler_and_retires_legacy_edition(
+    db, tmp_path, catalog, monkeypatch
+):
+    import hashlib
+
+    from app_data_service.modules.board_game_agent import catalog_startup, library_v2_import
+
+    # 1. Seed legacy catalog with underscore edition_id "modern_art" and a kept legacy game.
+    legacy_root = tmp_path / "legacy"
+    legacy_root.mkdir()
+    legacy_src, store = inputs(legacy_root, ("modern_art", "legacy_keep"))
+    legacy_plan = plan_library(legacy_src)
+    assert not legacy_plan.errors, legacy_plan.errors
+    prev_revision = publish(db, legacy_plan, store)
+
+    # 2. Prepare a v3.9 source for hyphenated "modern-art" sharing slug "modern_art".
+    v2_src = tmp_path / "v2_source"
+    game_dir = v2_src / "games/modern-art"
+    (game_dir / "raw").mkdir(parents=True)
+    (game_dir / "media").mkdir(parents=True)
+    (game_dir / "rules").mkdir(parents=True)
+    (game_dir / "game.yaml").write_text("schema_version: 2\nid: modern-art\n", encoding="utf-8")
+    pdf_bytes = b"%PDF-1.4\nmodern art rules\n"
+    cover_bytes = b"RIFFwebp"
+    rule_md = b"# Double Auction\nNew auctioneer keeps proceeds.\n"
+    (game_dir / "raw/rules.pdf").write_bytes(pdf_bytes)
+    (game_dir / "media/cover.webp").write_bytes(cover_bytes)
+    (game_dir / "rules/en.md").write_bytes(rule_md)
+
+    pdf_sha = hashlib.sha256(pdf_bytes).hexdigest()
+    cover_sha = hashlib.sha256(cover_bytes).hexdigest()
+    locale = {
+        "title": "现代艺术",
+        "subtitle": "",
+        "edition_label": "CMON 2017",
+        "score_count_label": "",
+        "release_year": "2017",
+        "category_line": "",
+        "learning_difficulty": "",
+        "per_player_time": "",
+        "setup_time": "",
+        "language_requirement": "",
+        "hero_tagline": "",
+        "summary": "Auction board game",
+        "mentor_pitch": "",
+        "play_time": "",
+        "player_count": "3-5",
+        "complexity": "",
+        "assistant_intro": "",
+        "aliases": [],
+        "designers": [],
+        "publishers": [],
+        "keywords": [],
+        "local_aliases": [],
+        "local_designers": [],
+        "local_publishers": [],
+        "local_keywords": [],
+        "rank_badges": [],
+        "round_flow": [],
+        "assistant_skills": [],
+        "quick_prompts": [],
+    }
+    compiled_record = {
+        "game": {
+            "schema_version": 2,
+            "id": "modern-art",
+            "slug": "modern_art",
+            "edition_code": "cmon-2017",
+            "titles": {"en": "Modern Art", "zhHans": "现代艺术"},
+            "display": {
+                "enabled": True,
+                "sort_order": 150,
+                "card_accent": "0xFFB33A2A",
+                "score": "7.5",
+                "supported_players": [3, 4, 5],
+                "recommended_player": 4,
+                "categories": ["strategy"],
+                "locales": {"zhHans": locale},
+            },
+            "sources": [
+                {
+                    "id": "cmon-pdf",
+                    "file": "raw/rules.pdf",
+                    "kind": "rulebook",
+                    "authority": "official",
+                    "language": "en",
+                    "status": "available",
+                    "sha256": pdf_sha,
+                    "visibility": "public",
+                    "publish_file": True,
+                    "ai_enabled": True,
+                }
+            ],
+            "media": [
+                {
+                    "id": "base-cover",
+                    "file": "media/cover.webp",
+                    "role": "cover",
+                    "derived_from": "cmon-pdf",
+                    "priority": 0,
+                    "width": 640,
+                    "height": 640,
+                    "sha256": cover_sha,
+                    "visibility": "public",
+                    "publish_file": True,
+                }
+            ],
+            "rule_docs": [
+                {
+                    "id": "zh-rules",
+                    "file": "rules/en.md",
+                    "ruleset_ids": ["en-2017"],
+                    "language": "zh-Hans",
+                    "source_language": "en",
+                    "source_authority": "official",
+                    "content_origin": "local_translation",
+                    "content_type": "rule",
+                    "derived_from": ["cmon-pdf"],
+                    "visibility": "public",
+                    "publish_reader_doc": False,
+                    "ai_enabled": True,
+                }
+            ],
+            "rulesets": [
+                {
+                    "id": "en-2017",
+                    "label": "CMON 2017",
+                    "language": "en",
+                    "default": True,
+                    "aliases": ["2017"],
+                    "source_id": "cmon-pdf",
+                }
+            ],
+            "glossary": [],
+            "expansions": [],
+        },
+        "chunks": {
+            "auction.double": {
+                "id": "auction.double",
+                "doc": "zh-rules",
+                "expansion_id": None,
+                "requires_expansion_ids": [],
+                "ruleset_ids": ["en-2017"],
+                "section_path": "Auctions > Double Auction",
+                "title": "Double Auction",
+                "content": "The new auctioneer keeps all proceeds from the double auction.",
+                "content_type": "rule",
+                "authority": "official",
+                "content_origin": "local_translation",
+                "visibility": "public",
+                "ai_enabled": True,
+                "overrides_chunk_ids": [],
+                "tags": ["double auction", "proceeds"],
+                "evidence_refs": [
+                    {
+                        "kind": "pdf",
+                        "authority": "official",
+                        "source_id": "cmon-pdf",
+                        "ruleset_id": "en-2017",
+                        "page_start": 3,
+                        "page_end": 3,
+                    }
+                ],
+            }
+        },
+        "notes": {},
+        "expansion_relations": {},
+    }
+
+    monkeypatch.setattr(library_v2_import, "_compile", lambda *_: compiled_record)
+    bundle_dir = tmp_path / "nas_bundle"
+    compiled = library_v2_import.compile_v2_bundle(
+        v2_src, bundle_dir, selected=["modern-art"], retire_editions=["modern_art"]
+    )
+    assert compiled["ready"] is True
+    assert compiled["retire_editions"] == ["modern_art"]
+    assert compiled["games"] == ["modern-art"]
+
+    # 3. Disable compiler completely to prove zero-dependency NAS import from bundle.json.
+    monkeypatch.delenv("BOARD_LIBRARY_COMPILER", raising=False)
+    monkeypatch.setattr(
+        library_v2_import,
+        "_compile",
+        lambda *_: (_ for _ in ()).throw(AssertionError("compiler must not run for bundle")),
+    )
+
+    # Tampered file must fail verification.
+    rule_copy = bundle_dir / "games/modern-art/rules/en.md"
+    rule_copy.write_bytes(rule_md + b"tampered")
+    tampered_plan = plan_library(bundle_dir)
+    assert any(err["code"] == "library_v2_bundle_file_mismatch" for err in tampered_plan.errors)
+    rule_copy.write_bytes(rule_md)
+
+    # 4. Run one-shot auto import (same flow as NAS fixed directory) against real PostgreSQL.
+    outcome = catalog_startup.run_import(
+        db.migrator, bundle_dir, store, import_id="v39-modern-art-bundle", log=lambda *_, **__: None
+    )
+    assert outcome["status"] == "completed"
+    assert outcome["retired_editions"] == ["modern_art"]
+    new_revision = outcome["revision"]
+    assert new_revision > prev_revision
+
+    # Idempotent rerun skips cleanly.
+    repeat = catalog_startup.run_import(
+        db.migrator, bundle_dir, store, import_id="v39-modern-art-bundle", log=lambda *_, **__: None
+    )
+    assert repeat["status"] == "already_completed"
+    assert repeat["revision"] == new_revision
+
+    # 5. Verify catalog, changes feed, and live rule search.
+    client = catalog(store)
+    listing = client.get(CATALOG).json()
+    listed_ids = {item["id"] for item in listing["items"]}
+    assert "modern-art" in listed_ids
+    assert "legacy_keep" in listed_ids
+    assert "modern_art" not in listed_ids
+
+    changes = client.get(f"{CATALOG}/changes?after={prev_revision}").json()["items"]
+    assert {"edition_id": "modern_art", "kind": "unpublish"} in [
+        {"edition_id": c["edition_id"], "kind": c["kind"]} for c in changes
+    ]
+    assert {"edition_id": "modern-art", "kind": "upsert"} in [
+        {"edition_id": c["edition_id"], "kind": c["kind"]} for c in changes
+    ]
+
+    found = rule_search.search(
+        db.runtime,
+        rule_search.RuleQuery(
+            edition_id="modern-art",
+            answer_mode="official_only",
+            publication_revision=new_revision,
+        ),
+        "double auction proceeds",
+    )
+    assert [row["chunkId"] for row in found["official_matches"]] == ["auction.double"]
+    assert found["citations"][0]["page"] == 3
+
+
+def test_publish_library_retire_editions_guards(db, tmp_path):
+    retire_root = tmp_path / "retire_guards"
+    retire_root.mkdir()
+    src, store = inputs(retire_root, ("old_a", "old_b"))
+    initial = plan_library(src)
+    publish(db, initial, store)
+
+    # Cannot retire an edition that is also being published in the same batch.
+    draft_a = import_library(db.migrator, plan_library(src, ["old_a"]), store)
+    with pytest.raises(ValueError, match="cannot_retire_incoming_edition"):
+        publish_library(db.migrator, draft_a["batch_id"], store, retire_editions=["old_a"])
+
+    # Stale retirement must fail if the retired edition changed after draft creation.
+    (src / "assets/games/old_b/docs/rules.md").write_text("updated b", encoding="utf-8")
+    draft_for_a = import_library(db.migrator, plan_library(src, ["old_a"]), store)
+    updated_b = import_library(db.migrator, plan_library(src, ["old_b"]), store)
+    publish_library(db.migrator, updated_b["batch_id"], store)
+    with pytest.raises(ValueError, match="library_draft_conflict_reimport_required"):
+        publish_library(db.migrator, draft_for_a["batch_id"], store, retire_editions=["old_b"])

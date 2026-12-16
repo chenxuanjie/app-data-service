@@ -10,7 +10,20 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import catalog_models as m
-from .catalog_import import _inventory_files, _resource, digest_file, safe_path
+from .catalog_import import (
+    _inventory_files,
+    _json_object,
+    _resource,
+    digest_file,
+    identifier,
+    safe_path,
+)
+
+BUNDLE_FILE = "bundle.json"
+BUNDLE_FORMAT = "board_library_v2_precompiled"
+BUNDLE_SCHEMA_VERSION = 1
+MAX_BUNDLE_BYTES = 16 * 1024 * 1024
+SHA256_HEX = 64
 
 
 def _compile(plan, game_id, compiler):
@@ -348,8 +361,74 @@ def _records(plan, record, prefix):
         derivation["resolved_source_id"] = derivation["source_reference"]
 
 
+def _validate_retire_editions(values):
+    if values is None:
+        return []
+    if not isinstance(values, list) or len(values) > 100:
+        raise ValueError("invalid_retire_editions")
+    cleaned = [identifier(value) for value in values]
+    if len(set(cleaned)) != len(cleaned):
+        raise ValueError("duplicate_retire_editions")
+    return cleaned
+
+
+def _load_bundle(plan):
+    path = safe_path(plan.source, BUNDLE_FILE)
+    if not path.is_file():
+        return None
+    if path.stat().st_size > MAX_BUNDLE_BYTES:
+        raise ValueError("library_v2_compile_budget")
+    with path.open("rb") as stream:
+        raw = stream.read(MAX_BUNDLE_BYTES + 1)
+    if len(raw) > MAX_BUNDLE_BYTES:
+        raise ValueError("library_v2_compile_budget")
+    data = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_json_object)
+    if (
+        not isinstance(data, dict)
+        or data.get("schema_version") != BUNDLE_SCHEMA_VERSION
+        or data.get("format") != BUNDLE_FORMAT
+        or not isinstance(data.get("games"), dict)
+        or not data["games"]
+    ):
+        raise ValueError("invalid_library_v2_bundle")
+    retire = _validate_retire_editions(data.get("retire_editions"))
+    return data["games"], retire
+
+
+def _bundle_record(key, entry, hashes):
+    if not isinstance(entry, dict):
+        raise ValueError("invalid_library_v2_bundle")
+    expected = entry.get("files")
+    record = entry.get("record")
+    if (
+        not isinstance(expected, dict)
+        or not expected
+        or not isinstance(record, dict)
+        or not isinstance(record.get("game"), dict)
+    ):
+        raise ValueError("invalid_library_v2_bundle")
+    prefix = f"games/{key}/"
+    for rel, digest in expected.items():
+        if (
+            not isinstance(rel, str)
+            or not rel.startswith(prefix)
+            or not isinstance(digest, str)
+            or len(digest) != SHA256_HEX
+            or any(ch not in "0123456789abcdef" for ch in digest)
+        ):
+            raise ValueError("invalid_library_v2_bundle")
+    if hashes != expected:
+        raise ValueError("library_v2_bundle_file_mismatch")
+    if record["game"].get("schema_version") != 2 or record["game"].get("id") != key:
+        raise ValueError("library_v2_identity_mismatch")
+    return record
+
+
 def load_v2(plan, wanted, compiler=None):
     games = safe_path(plan.source, "games")
+    bundle_games, bundle_retire = (None, [])
+    if not compiler and (plan.source / BUNDLE_FILE).exists():
+        bundle_games, bundle_retire = _load_bundle(plan)
     directories = []
     for path in sorted(games.iterdir()):
         if not path.name.startswith(".") and (not wanted or path.name in wanted):
@@ -368,7 +447,12 @@ def load_v2(plan, wanted, compiler=None):
                 for path in _inventory_files(plan, directory, key)
             }
             hashes = {path: plan.file(path) for path in sorted(inventory)}
-            record = _compile(plan, key, compiler)
+            if bundle_games is not None:
+                if key not in bundle_games:
+                    raise ValueError("library_v2_bundle_missing_game")
+                record = _bundle_record(key, bundle_games[key], hashes)
+            else:
+                record = _compile(plan, key, compiler)
             for path, digest in hashes.items():
                 if digest != digest_file(safe_path(plan.source, path))[0]:
                     raise ValueError("library_v2_source_changed")
@@ -383,6 +467,12 @@ def load_v2(plan, wanted, compiler=None):
                     "code": str(error) if isinstance(error, ValueError) else type(error).__name__,
                 }
             )
+    if bundle_retire:
+        incoming_ids = {row["id"] for row in plan.rows[m.editions.name]}
+        if incoming_ids.intersection(bundle_retire):
+            plan.errors.append({"code": "cannot_retire_incoming_edition"})
+        else:
+            plan.retire_editions = bundle_retire
     identities = [row["slug"] for row in plan.rows[m.editions.name]]
     resource_ids = [row["id"] for row in plan.rows[m.resources.name]]
     if len(set(identities)) != len(identities) or len(set(resource_ids)) != len(resource_ids):
@@ -390,3 +480,93 @@ def load_v2(plan, wanted, compiler=None):
     if not identities:
         plan.errors.append({"code": "empty_library_plan"})
     return plan
+
+
+def compile_v2_bundle(source, output, *, selected=None, compiler=None, retire_editions=None):
+    from .catalog_import import LibraryPlan, plan_library
+
+    original_source = Path(source)
+    if original_source.is_symlink() or getattr(original_source, "is_junction", lambda: False)():
+        raise ValueError("linked_source_root")
+    src = original_source.resolve()
+    if not src.is_dir() or not (src / "games").is_dir():
+        raise ValueError("source_directory_required")
+
+    original_output = Path(output)
+    if original_output.is_symlink() or getattr(original_output, "is_junction", lambda: False)():
+        raise ValueError("linked_bundle_output")
+    dst = original_output.resolve()
+    if dst == src or dst.is_relative_to(src) or src.is_relative_to(dst):
+        raise ValueError("source_and_bundle_output_must_be_separate")
+    if dst.exists():
+        if not dst.is_dir() or any(dst.iterdir()):
+            raise ValueError("bundle_output_must_be_empty_or_new")
+
+    retire = _validate_retire_editions(list(retire_editions) if retire_editions else None)
+    plan = LibraryPlan(src)
+    wanted = set(selected or ())
+    games_dir = safe_path(src, "games")
+    directories = []
+    for path in sorted(games_dir.iterdir()):
+        if not path.name.startswith(".") and (not wanted or path.name in wanted):
+            directory = safe_path(src, f"games/{path.name}")
+            if directory.is_dir():
+                directories.append(directory)
+    missing = wanted.difference(path.name for path in directories)
+    if missing:
+        raise ValueError("unknown_selected_games:" + ",".join(sorted(missing)))
+    if not directories:
+        raise ValueError("empty_library_plan")
+
+    compiled_games = {}
+    files_to_copy = {}
+    for directory in directories:
+        key = directory.name
+        inventory = sorted(
+            path.relative_to(src).as_posix() for path in _inventory_files(plan, directory, key)
+        )
+        hashes = {rel: digest_file(safe_path(src, rel))[0] for rel in inventory}
+        record = _compile(plan, key, compiler)
+        for rel, digest in hashes.items():
+            if digest != digest_file(safe_path(src, rel))[0]:
+                raise ValueError("library_v2_source_changed")
+        compiled_games[key] = {"record": record, "files": hashes}
+        files_to_copy.update(hashes)
+
+    if set(compiled_games).intersection(retire):
+        raise ValueError("cannot_retire_incoming_edition")
+
+    dst.mkdir(parents=True, exist_ok=True)
+    for rel, expected_digest in sorted(files_to_copy.items()):
+        src_file = safe_path(src, rel)
+        dst_file = safe_path(dst, rel)
+        dst_file.parent.mkdir(parents=True, exist_ok=True)
+        with src_file.open("rb") as incoming, dst_file.open("wb") as outgoing:
+            while chunk := incoming.read(1024 * 1024):
+                outgoing.write(chunk)
+        if digest_file(dst_file)[0] != expected_digest:
+            raise ValueError("bundle_copy_integrity_failure")
+
+    bundle = {
+        "schema_version": BUNDLE_SCHEMA_VERSION,
+        "format": BUNDLE_FORMAT,
+        "games": compiled_games,
+        "retire_editions": retire,
+    }
+    encoded = json.dumps(bundle, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
+        "utf-8"
+    )
+    if len(encoded) > MAX_BUNDLE_BYTES:
+        raise ValueError("library_v2_compile_budget")
+    (dst / BUNDLE_FILE).write_bytes(encoded)
+
+    verified = plan_library(dst)
+    if verified.errors:
+        raise ValueError("bundle_verification_failed:" + json.dumps(verified.errors))
+    return {
+        **verified.summary(),
+        "output": str(dst),
+        "bundle_file": str(dst / BUNDLE_FILE),
+        "bundle_bytes": len(encoded),
+        "games": sorted(compiled_games),
+    }

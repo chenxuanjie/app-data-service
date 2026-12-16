@@ -24,6 +24,8 @@ def _test_publication(archive):
     snapshot = {row["snapshot"]["id"]: row["snapshot"] for row in plan.sources}
     resources = {row["id"]: row for row in plan.rows[m.resources.name]}
     for row in plan.rows[m.rule_chunks.name] + plan.rows[m.rule_notes.name]:
+        if row["visibility"] == "public" and row["ai_enabled"]:
+            continue
         game_id = row["edition_id"]
         sources = {source["id"]: source for source in snapshot[game_id]["sources"]}
         refs = []
@@ -114,19 +116,40 @@ def test_local_corpus_l2(request, tmp_path):
     store.mkdir()
     archive = import_library(db.migrator, plan, store)
     published = publish_library(db.migrator, archive["batch_id"], store)
+    public_editions = {
+        row["edition_id"]
+        for row in plan.rows[m.rule_chunks.name]
+        if row["visibility"] == "public" and row["ai_enabled"]
+    }
+    archive_editions = {row["id"] for row in plan.rows[m.editions.name]} - public_editions
     with db.runtime.begin() as connection:
         connection.exec_driver_sql("SELECT set_config('app.app_id','board_game_agent',true)")
-        assert not connection.scalar(m.rule_chunks.select().limit(1))
-        assert not connection.scalar(m.rule_notes.select().limit(1))
-    for game in plan.rows[m.editions.name]:
+        if archive_editions:
+            assert not connection.scalar(
+                m.rule_chunks.select()
+                .where(m.rule_chunks.c.edition_id.in_(archive_editions))
+                .limit(1)
+            )
+            assert not connection.scalar(
+                m.rule_notes.select()
+                .where(m.rule_notes.c.edition_id.in_(archive_editions))
+                .limit(1)
+            )
+        assert not connection.scalar(
+            m.resources.select().where(m.resources.c.visibility != "public").limit(1)
+        )
+    for edition_id in sorted(archive_editions):
         options = rule_search.RuleQuery(
-            edition_id=game["id"], publication_revision=published["revision"]
+            edition_id=edition_id, publication_revision=published["revision"]
         )
         with pytest.raises(rule_search.RuleSearchError, match="rules_unavailable"):
             rule_search.read_toc(db.runtime, options)
 
-    draft = import_library(db.migrator, _test_publication(plan), store)
-    selected = publish_library(db.migrator, draft["batch_id"], store)["revision"]
+    if archive_editions:
+        draft = import_library(db.migrator, _test_publication(plan), store)
+        selected = publish_library(db.migrator, draft["batch_id"], store)["revision"]
+    else:
+        selected = published["revision"]
     report = {}
     for game in plan.rows[m.editions.name]:
         edition = game["id"]

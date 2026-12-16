@@ -226,6 +226,7 @@ class LibraryPlan:
     sources: list = field(default_factory=list)
     errors: list = field(default_factory=list)
     warnings: list = field(default_factory=list)
+    retire_editions: list[str] = field(default_factory=list)
     _paths: dict = field(default_factory=dict)
     _json_bytes: int = 0
 
@@ -239,6 +240,7 @@ class LibraryPlan:
             "source_documents": len(self.sources),
             "sql_file_candidates": sum(f["sql_inline"] for f in self.files.values()),
             "sql_file_max_bytes": self.sql_file_max,
+            "retire_editions": list(self.retire_editions),
             "errors": list(self.errors),
             "warnings": list(self.warnings),
             "ready": not self.errors,
@@ -253,6 +255,7 @@ class LibraryPlan:
                 {
                     "rows": self.rows,
                     "sql_file_max_bytes": self.sql_file_max,
+                    "retire_editions": sorted(set(self.retire_editions)),
                     "source_files": sorted(self._paths.items()),
                     "sources": [{"path": s["path"], "sha256": s["sha256"]} for s in self.sources],
                     "files": [

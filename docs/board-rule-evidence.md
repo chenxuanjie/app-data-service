@@ -4,16 +4,49 @@
 
 ## 导入资料
 
-新版资料仓使用 `games/<id>/game.yaml` 和 `rules/eval.yaml`。运行维护命令前，需要可执行的 v3.9 Skill 编译器，以及该编译器环境所需的 PyYAML、Pillow 和 `pdfinfo`。后端通过编译器的无写入 `compile` 命令校验原始资料、物理页码、派生关系、评测题与成品图片。旧版 Catalog 资料仍可通过原入口导入。
+新版资料仓使用 `games/<id>/game.yaml` 和 `rules/eval.yaml`。支持两种等价的导入路径：
+
+### 路径一：本地预编译导入包 → 放进 NAS 固定目录免依赖导入（推荐）
+
+先在具备 v3.9 编译器与 `PyYAML`/`Pillow`/`pdfinfo` 的开发机预编译出自包含导入包（生成 `bundle.json` 与待导入原件，并即时完成核验）：
+
+```powershell
+$env:BOARD_LIBRARY_COMPILER_PYTHON = '<编译器所用的 Python>'
+app-data board-compile-library `
+  --source '<本地资料仓>' `
+  --compiler '<Skill>/scripts/bga_lib.py' `
+  --output '<预编译导入包目录>' `
+  --games exploding-kittens cabo modern-art `
+  --retire-editions modern_art
+```
+
+将 `<预编译导入包目录>` 复制到 NAS 目录后，直接使用线上 `ghcr.io/chenxuanjie/app-data-service:nas` 镜像即可执行导入发布，**NAS 侧不需要 `bga_lib.py`、`PyYAML`、`Pillow` 或 `pdfinfo`**。后端会逐文件校验 `bundle.json` 中登记的 SHA-256，并在同一原子发布事务中按 `retire_editions` 平滑退役旧下划线 `edition_id`（保留历史批次、收藏/投票/评论与其余存量桌游，并向客户端发出 `unpublish` + `upsert` 变更）：
+
+```bash
+docker run --rm \
+  --network postgresql-database_default \
+  -v <NAS预编译导入包目录>:/import/board-library:ro \
+  -v <实际资料卷名>:/data/board-library \
+  -e APP_DATA_DATABASE_URL='<migrator 维护连接>' \
+  -e APP_DATA_BOARD_LIBRARY_SOURCE=/import/board-library \
+  -e APP_DATA_BOARD_LIBRARY_STORE=/data/board-library \
+  -e APP_DATA_BOARD_LIBRARY_IMPORT_ID=v39-2026-12-16 \
+  ghcr.io/chenxuanjie/app-data-service:nas \
+  app-data board-auto-import-library
+```
+
+### 路径二：开发机直连即时编译导入
+
+运行维护命令前，需要可执行的 v3.9 Skill 编译器，以及该编译器环境所需的 PyYAML、Pillow 和 `pdfinfo`。后端通过编译器的无写入 `compile` 命令校验原始资料、物理页码、派生关系、评测题与成品图片。旧版 Catalog 资料仍可通过原入口导入。
 
 ```powershell
 $env:BOARD_LIBRARY_COMPILER_PYTHON = '<编译器所用的 Python>'
 app-data board-plan-library --source '<本地资料仓>' --compiler '<Skill>/scripts/bga_lib.py'
 app-data board-import-library --source '<本地资料仓>' --compiler '<Skill>/scripts/bga_lib.py' --store '<内容存储>'
-app-data board-publish-library --batch '<已验证的批次 ID>' --store '<内容存储>'
+app-data board-publish-library --batch '<已验证的批次 ID>' --store '<内容存储>' --retire-editions modern_art
 ```
 
-也可以通过 `BOARD_LIBRARY_COMPILER` 指定可信编译器。可选 `--games` 限定本次输入，未选版次沿用当前发布的批次。归档资料可保留在 SQL 和内容存储，其下载、问答和派生物权限按显式标记执行。隔离测试发布使用 `conftest.py` 生成的临时数据库。
+也可以通过 `BOARD_LIBRARY_COMPILER` 指定可信编译器。可选 `--games` 限定本次输入，未选版次沿用当前发布的批次；`--retire-editions` 用于在发布时原子下线被新版替代的旧 `edition_id`（例如旧下划线 `modern_art` 切到新版 `modern-art`）。归档资料可保留在 SQL 和内容存储，其下载、问答和派生物权限按显式标记执行。隔离测试发布使用 `conftest.py` 生成的临时数据库。
 
 ## 规则接口
 

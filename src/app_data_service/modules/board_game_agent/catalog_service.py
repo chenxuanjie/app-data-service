@@ -11,7 +11,7 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 import sqlalchemy as sa
 
 from . import catalog_models as m
-from .catalog_import import MAX_FILE, digest_file, safe_path
+from .catalog_import import MAX_FILE, digest_file, identifier, safe_path
 from .catalog_objects import save_objects
 
 
@@ -111,7 +111,9 @@ def import_library(engine, plan, store, *, progress=None):
         for previous in c.execute(
             sa.select(m.batches).where(m.batches.c.source_hash == source_hash)
         ).mappings():
-            if all(current.get(key) == previous["id"] for key in ids):
+            if all(current.get(key) == previous["id"] for key in ids) and all(
+                eid not in current for eid in plan.retire_editions
+            ):
                 released = c.scalar(
                     sa.select(m.releases.c.revision).where(m.releases.c.batch_id == previous["id"])
                 )
@@ -175,11 +177,23 @@ def import_library(engine, plan, store, *, progress=None):
     }
 
 
-def publish_library(engine, batch_id, store):
+def _normalize_retire(values):
+    if values is None:
+        return None
+    cleaned = [identifier(value) for value in values]
+    if len(cleaned) > 100:
+        raise ValueError("invalid_retire_editions")
+    if len(set(cleaned)) != len(cleaned):
+        raise ValueError("duplicate_retire_editions")
+    return sorted(cleaned)
+
+
+def publish_library(engine, batch_id, store, *, retire_editions=None):
     try:
         batch_id = UUID(str(batch_id))
     except ValueError as error:
         raise ValueError("invalid_library_batch") from error
+    explicit_retire = _normalize_retire(retire_editions)
     root = storage_root(store)
     with engine.connect() as c:
         batch = (
@@ -199,6 +213,11 @@ def publish_library(engine, batch_id, store):
             .mappings()
             .all()
         )
+    retired = (
+        explicit_retire
+        if explicit_retire is not None
+        else _normalize_retire(batch["report"].get("retire_editions") or [])
+    )
     for blob in blobs:
         path = safe_path(root, blob["storage_key"])
         if not path.is_file() or digest_file(path) != (blob["sha256"], blob["size"]):
@@ -222,14 +241,20 @@ def publish_library(engine, batch_id, store):
         )
         if not editions:
             raise ValueError("empty_library_batch")
-        if any(current.get(row["id"]) != base.get(row["id"]) for row in editions):
-            raise ValueError("library_draft_conflict_reimport_required")
         ids = [row["id"] for row in editions]
+        if set(ids).intersection(retired):
+            raise ValueError("cannot_retire_incoming_edition")
+        if any(current.get(row["id"]) != base.get(row["id"]) for row in editions) or any(
+            current.get(eid) != base.get(eid) for eid in retired
+        ):
+            raise ValueError("library_draft_conflict_reimport_required")
+        active_retired = [eid for eid in retired if eid in current]
+        excluded = [*ids, *active_retired]
         retained = (
             c.execute(
                 sa.select(m.editions)
                 .select_from(current_editions(current_revision))
-                .where(m.editions.c.id.not_in(ids))
+                .where(m.editions.c.id.not_in(excluded))
             )
             .mappings()
             .all()
@@ -265,7 +290,8 @@ def publish_library(engine, batch_id, store):
             m.entries.insert().from_select(
                 ["revision", "edition_id", "batch_id"],
                 sa.select(sa.literal(revision), m.entries.c.edition_id, m.entries.c.batch_id).where(
-                    m.entries.c.revision == current_revision, m.entries.c.edition_id.not_in(ids)
+                    m.entries.c.revision == current_revision,
+                    m.entries.c.edition_id.not_in(excluded),
                 ),
             )
         )
@@ -279,6 +305,10 @@ def publish_library(engine, batch_id, store):
         c.execute(
             m.changes.insert(),
             [
+                {"revision": revision, "edition_id": eid, "kind": "unpublish"}
+                for eid in active_retired
+            ]
+            + [
                 {
                     "revision": revision,
                     "edition_id": row["id"],
@@ -295,6 +325,7 @@ def publish_library(engine, batch_id, store):
         "published": True,
         "already_published": False,
         "entries": len(editions),
+        "retired_editions": active_retired,
     }
 
 

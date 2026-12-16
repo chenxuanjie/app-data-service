@@ -93,7 +93,14 @@ def _log_games(c, batch, log):
 
 
 def run_import(
-    engine, source, store, *, import_id="initial", sql_file_max=DEFAULT_SQL_FILE_MAX, log=emit
+    engine,
+    source,
+    store,
+    *,
+    import_id="initial",
+    sql_file_max=DEFAULT_SQL_FILE_MAX,
+    retire_editions=None,
+    log=emit,
 ):
     identifier(import_id)
     root = storage_root(store)
@@ -157,7 +164,9 @@ def run_import(
             log("copying_and_saving", message="正在复制原件并将小文件内容写入 SQL")
             draft = import_library(engine, plan, root, progress=log)
             log("draft_saved", batch_id=draft["batch_id"], counts=draft["counts"])
-            published = publish_library(engine, draft["batch_id"], root)
+            published = publish_library(
+                engine, draft["batch_id"], root, retire_editions=retire_editions
+            )
             batch = UUID(draft["batch_id"])
             with object_transaction(engine) as c:
                 c.execute(
@@ -201,6 +210,7 @@ def run_import(
                 batch_id=str(batch),
                 revision=published["revision"],
                 games=len(plan.rows[m.editions.name]),
+                retired_editions=published.get("retired_editions", []),
                 source_files=total,
                 sql_small_files=inline,
                 warnings=len(plan.warnings),
@@ -210,6 +220,7 @@ def run_import(
                 "status": "completed",
                 "revision": published["revision"],
                 "games": len(plan.rows[m.editions.name]),
+                "retired_editions": published.get("retired_editions", []),
                 "sql_small_files": inline,
             }
         finally:
@@ -220,6 +231,10 @@ def from_environment():
     source = os.environ.get("APP_DATA_BOARD_LIBRARY_SOURCE", "")
     if not source:
         return {"board_library_import": "disabled"}
+    retire_raw = os.environ.get("APP_DATA_BOARD_LIBRARY_RETIRE_EDITIONS", "").strip()
+    retire = (
+        [item.strip() for item in retire_raw.split(",") if item.strip()] if retire_raw else None
+    )
     engine = None
     try:
         engine = make_engine(database_url())
@@ -231,6 +246,7 @@ def from_environment():
             sql_file_max=int(
                 os.environ.get("APP_DATA_BOARD_LIBRARY_SQL_MAX_BYTES", str(DEFAULT_SQL_FILE_MAX))
             ),
+            retire_editions=retire,
         )
     except (ValueError, OSError, SQLAlchemyError, RecursionError) as error:
         # Do not print database URLs, provider responses, private bodies or raw errors.
