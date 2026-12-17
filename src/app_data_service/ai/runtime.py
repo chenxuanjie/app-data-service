@@ -36,6 +36,7 @@ from .provider import (
     install_model_discovery,
     is_valid_model_id,
     resolve_default_model,
+    safe_error_details,
 )
 from .transport import AgentActor, AgentStream
 
@@ -472,6 +473,16 @@ class AssistantService:
                 }
                 code = str(error) if str(error) in known else "assistant_run_failed"
             except (APIError, httpx.HTTPError) as error:
+                status, err_code, err_type = safe_error_details(error)
+                logger.warning(
+                    "assistant app=%s op=model_output model=%s error=%s status=%s code=%s type=%s",
+                    self.profile.app_id,
+                    context.model if is_valid_model_id(context.model) else None,
+                    type(error).__name__,
+                    status,
+                    err_code,
+                    err_type,
+                )
                 code = (
                     "assistant_busy"
                     if getattr(error, "status_code", None) == 429

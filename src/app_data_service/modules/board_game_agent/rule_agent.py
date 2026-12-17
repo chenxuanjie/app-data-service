@@ -185,19 +185,36 @@ def _register(turn, data):
     saved = turn.setdefault("candidates", {})
     candidate_chunks = turn.setdefault("candidate_chunks", {})
     candidate_texts = turn.setdefault("candidate_texts", {})
+    candidate_locators = turn.setdefault("candidate_locators", {})
     chunk_evidence = turn.setdefault("chunk_evidence", {})
     superseded_chunks = turn.setdefault("superseded_chunks", {})
     id_map = {}
     for citation in data["citations"]:
         old_id = citation["evidenceId"]
+        rects = citation.pop("rects", None)
+        anchor_text = citation.pop("anchorText", None)
+        locator = {}
+        if rects:
+            locator["rects"] = [dict(rect) for rect in rects]
+        if anchor_text:
+            locator["anchorText"] = anchor_text
         value = {k: v for k, v in citation.items() if k != "evidenceId"}
-        key = next((key for key, saved_value in saved.items() if saved_value == value), None)
+        key = next(
+            (
+                key
+                for key, saved_value in saved.items()
+                if saved_value == value and candidate_locators.get(key, {}) == locator
+            ),
+            None,
+        )
         if key is None:
             if len(saved) >= 200:
                 raise rules.RuleSearchError("rule_evidence_budget")
             namespace = turn["evidence_namespace"]
             key = f"E{namespace}{len(saved) + 1:02}"
             saved[key] = value
+            if locator:
+                candidate_locators[key] = locator
         id_map[old_id] = key
         citation["evidenceId"] = key
     for field in ("official_matches", "community_matches", "web_matches", "related_notes"):
@@ -423,19 +440,35 @@ def finalize(turn, status, evidence_ids, matched_quotes=None):
         consume_repair(turn)
         return failed(turn.get("error", "invalid_rule_evidence"))
     candidate_texts = turn.get("candidate_texts") or {}
+    candidate_locators = turn.get("candidate_locators") or {}
     quote_map = _coerce_matched_quotes(matched_quotes)
     passages = {}
     for key in ids:
+        passage: dict[str, object] = {}
         text = candidate_texts.get(key)
         if isinstance(text, str) and text.strip():
-            passage = _build_passage(text, quote_map.get(key))
-            if passage:
-                passages[key] = passage
+            built = _build_passage(text, quote_map.get(key))
+            if built:
+                passage.update(built)
+        locator = candidate_locators.get(key)
+        if isinstance(locator, dict):
+            if locator.get("rects"):
+                passage["rects"] = [dict(rect) for rect in locator["rects"]]
+            if locator.get("anchorText"):
+                passage["anchorText"] = locator["anchorText"]
+        if passage:
+            passages[key] = passage
     finalized = {
         "answerStatus": status,
         "publicationRevision": revision,
         "usedEvidenceIds": ids,
-        "citations": [{"evidenceId": key, **candidates[key]} for key in ids],
+        "citations": [
+            {
+                "evidenceId": key,
+                **{k: v for k, v in candidates[key].items() if k not in ("rects", "anchorText")},
+            }
+            for key in ids
+        ],
     }
     if passages:
         finalized["passages"] = passages

@@ -35,7 +35,12 @@ from sqlalchemy import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from typing_extensions import TypedDict
 
-from app_data_service.ai.provider import ProviderSettings, web_search_enabled
+from app_data_service.ai.provider import (
+    MAX_OUTPUT_TOKENS,
+    ProviderSettings,
+    safe_error_details,
+    web_search_enabled,
+)
 
 from .favorite_rankings import RankingLocale, RankingsUnavailable, read_favorite_rankings
 from .rule_agent import FINALIZE, RULE_TOOLS, consume_repair, create_rule_tools, run_rules
@@ -86,6 +91,7 @@ SYSTEM_PROMPT = (
 class ClientCapabilities(TypedDict, total=False):
     client_tool_names: list[str]
     open_rankings: bool
+    inline_citations: bool
     thread_id: str
     run_options: dict
 
@@ -331,6 +337,21 @@ async def _confirm_rule_turn(request, handler):
     return ModelResponse([AIMessage(content="规则依据校验失败，暂时无法给出裁定。")])
 
 
+_EFFORT_MIN_OUTPUT_TOKENS = {
+    "medium": 8192,
+    "high": 16384,
+    "xhigh": 24576,
+    "max": 32768,
+}
+
+
+def _max_tokens_for_effort(model, effort: str | None) -> int:
+    raw = getattr(model, "max_tokens", None)
+    base = raw if type(raw) is int and raw > 0 else MAX_OUTPUT_TOKENS
+    minimum = _EFFORT_MIN_OUTPUT_TOKENS.get(effort or "")
+    return max(base, minimum) if minimum is not None else base
+
+
 def _apply_model_options(model, options):
     current = getattr(model, "model_name", None)
     if any(options.get(key) for key in ("model", "effort", "tier")):
@@ -344,6 +365,7 @@ def _apply_model_options(model, options):
                 if "effort" in options
                 else getattr(model, "reasoning", None),
                 "service_tier": options.get("tier", getattr(model, "service_tier", None)),
+                "max_tokens": _max_tokens_for_effort(model, options.get("effort")),
             }
         )
     if current == "":
@@ -371,7 +393,7 @@ def _trim_turn_messages(raw_messages):
     return messages
 
 
-def _build_system_message(base_system, options, *, confirmed=None):
+def _build_system_message(base_system, options, *, confirmed=None, inline_citations=False):
     system = base_system
     edition = options.get("edition_id")
     mode = options.get("answer_mode", "official_only")
@@ -445,15 +467,28 @@ def _build_system_message(base_system, options, *, confirmed=None):
         )
     if confirmed is not None:
         base_text = system.content if isinstance(system.content, str) else SYSTEM_PROMPT
+        used_ids = list(confirmed.get("usedEvidenceIds", ()))
+        if inline_citations and used_ids:
+            citation_instruction = (
+                "Write the final answer directly using only the confirmed evidence and status; "
+                "do not call any tools. Place [[E...]] double-bracket markers immediately after "
+                "claims supported by a confirmed usedEvidenceIds entry (for example [[E01]] or "
+                "[[E01]][[E02]]); use only exact IDs from Confirmed evidence IDs and always use "
+                "double brackets [[...]] rather than single brackets [...]. "
+            )
+        else:
+            citation_instruction = (
+                "Write the final answer directly using only the confirmed evidence and status; "
+                "do not call any tools and do not print internal evidence IDs or citation markers. "
+            )
         system = SystemMessage(
             content=(
                 base_text + " Final answer mode: evidence is already finalized and frozen. "
                 f"Publication revision: {confirmed.get('publicationRevision')!r}. "
                 f"Answer status: {confirmed.get('answerStatus')!r}. "
-                f"Confirmed evidence IDs: {list(confirmed.get('usedEvidenceIds', ()))!r}. "
-                "Write the final answer directly using only the confirmed evidence and status; "
-                "do not call any tools and do not print internal evidence IDs or citation markers. "
-                "The UI already displays structured citation cards with titles, printings, and "
+                f"Confirmed evidence IDs: {used_ids!r}. "
+                + citation_instruction
+                + "The UI already displays structured citation cards with titles, printings, and "
                 "page numbers below your reply, so do not append a trailing source line, "
                 "reference list, or page footer (such as '依据：...' or '参考来源：...'), and do "
                 "not print raw .md/.pdf filenames. Mention authority or printing names inline "
@@ -485,15 +520,31 @@ async def _invoke_model_with_stop(call_factory, model_label):
             if not model_call.done():
                 model_call.cancel()
             await asyncio.gather(model_call, stopping, return_exceptions=True)
-    except (APITimeoutError, httpx.TimeoutException):
+    except (APITimeoutError, httpx.TimeoutException) as error:
         if metrics is not None:
             metrics["error_category"] = "upstream_timeout"
-        logger.warning("board_agent model_error=upstream_timeout")
+        status, err_code, err_type = safe_error_details(error)
+        logger.warning(
+            "board_agent model=%s model_error=upstream_timeout error=%s status=%s code=%s type=%s",
+            model_label,
+            type(error).__name__,
+            status,
+            err_code,
+            err_type,
+        )
         raise UpstreamTimeoutError("upstream_read_timeout") from None
-    except (OpenAIError, ValueError) as error:
+    except (OpenAIError, httpx.HTTPError, ValueError) as error:
         if metrics is not None:
             metrics["error_category"] = "model_error"
-        logger.warning("board_agent model_error=%s", type(error).__name__)
+        status, err_code, err_type = safe_error_details(error)
+        logger.warning(
+            "board_agent model=%s model_error=%s status=%s code=%s type=%s",
+            model_label,
+            type(error).__name__,
+            status,
+            err_code,
+            err_type,
+        )
         raise RuntimeError("model_request_failed") from None
     finally:
         provider_ms = round((monotonic() - started) * 1000)
@@ -515,10 +566,15 @@ def _create_final_answer_middleware(base_model: BaseChatModel):
         if not turn or not turn.get("final") or turn.get("error"):
             return None
         confirmed = deepcopy(turn["final"])
-        options = (runtime.context or {}).get("run_options", {})
+        context = runtime.context or {}
+        options = context.get("run_options", {})
+        inline_citations = bool(context.get("inline_citations", False))
         messages = _trim_turn_messages(state["messages"])
         system = _build_system_message(
-            SystemMessage(content=SYSTEM_PROMPT), options, confirmed=confirmed
+            SystemMessage(content=SYSTEM_PROMPT),
+            options,
+            confirmed=confirmed,
+            inline_citations=inline_citations,
         )
         configured = _apply_model_options(base_model, options)
         stream_token = token_hex(8)

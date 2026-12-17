@@ -453,11 +453,20 @@ def _cite(result, row, group, expansions, current_resources):
                     f"?version={digest}&publication_revision={revision}"
                 ),
             )
+            if ref.get("kind") == "pdf":
+                if isinstance(ref.get("rects"), list) and ref["rects"]:
+                    citation["rects"] = [
+                        {k: rect[k] for k in ("page", "x0", "y0", "x1", "y1")}
+                        for rect in ref["rects"]
+                    ]
+                if isinstance(ref.get("anchor_text"), str) and ref["anchor_text"]:
+                    citation["anchorText"] = ref["anchor_text"]
         by_value = next(
             (
                 old
                 for old in result["citations"]
-                if all(old.get(k) == v for k, v in citation.items())
+                if (old.keys() - {"evidenceId"}) == citation.keys()
+                and all(old[k] == v for k, v in citation.items())
             ),
             None,
         )

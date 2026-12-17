@@ -499,3 +499,75 @@ def test_finalize_builds_verified_passages_without_mutating_citations():
     # Final-answer system prompt forbids trailing source/page footers.
     sys_msg = _build_system_message(None, {"edition_id": "cabo"}, confirmed=final["data"])
     assert "do not append a trailing source line" in sys_msg.content
+
+
+def test_register_pops_locators_and_finalize_merges_into_passages_even_without_text():
+    rect_a = [{"page": 2, "x0": 0.1, "y0": 0.2, "x1": 0.8, "y1": 0.3}]
+    rect_b = [{"page": 2, "x0": 0.1, "y0": 0.6, "x1": 0.8, "y1": 0.7}]
+    base_cit = {
+        "sourceAuthority": "official",
+        "group": "g",
+        "publicationRevision": 4,
+        "page": 2,
+        "title": "Rulebook",
+    }
+    turn = {
+        "options": {"answer_mode": "official_only"},
+        "required": True,
+        "scope": {"publication_revision": 4},
+        "groups": [{"id": "g"}],
+        "evidence_namespace": "abcde12345",
+    }
+    data = {
+        "official_matches": [
+            {
+                "evidenceId": "E01",
+                "evidenceIds": ["E01"],
+                "chunkId": "c1",
+                "group": "g",
+                "content": "Draw four cards face down.",
+            },
+            {
+                "evidenceId": "E02",
+                "evidenceIds": ["E02"],
+                "chunkId": "c2",
+                "group": "g",
+                "content": "   ",
+            },
+        ],
+        "community_matches": [],
+        "web_matches": [],
+        "related_notes": [],
+        "potential_conflicts": [],
+        "citations": [
+            {"evidenceId": "E01", **base_cit, "rects": rect_a, "anchorText": "Draw four"},
+            {"evidenceId": "E02", **base_cit, "rects": rect_b},
+            {
+                "evidenceId": "E03",
+                **base_cit,
+                "rects": [dict(rect_a[0])],
+                "anchorText": "Draw four",
+            },
+        ],
+    }
+    rule_agent._register(turn, data)
+    e1, e2, e3 = (c["evidenceId"] for c in data["citations"])
+    assert e1 == e3
+    assert e1 != e2
+    for cit in data["citations"]:
+        assert "rects" not in cit and "anchorText" not in cit
+    for saved in turn["candidates"].values():
+        assert "rects" not in saved and "anchorText" not in saved
+    assert turn["candidate_locators"][e1] == {"rects": rect_a, "anchorText": "Draw four"}
+    assert turn["candidate_locators"][e2] == {"rects": rect_b}
+    assert e2 not in turn.get("candidate_texts", {})
+
+    final = rule_agent.finalize(turn, "answered", [e1, e2])
+    assert final["code"] == "rule_evidence_finalized"
+    for cit in final["data"]["citations"]:
+        assert "rects" not in cit and "anchorText" not in cit
+    passages = final["data"]["passages"]
+    assert passages[e1]["before"] == "Draw four cards face down."
+    assert passages[e1]["rects"] == rect_a
+    assert passages[e1]["anchorText"] == "Draw four"
+    assert passages[e2] == {"rects": rect_b}

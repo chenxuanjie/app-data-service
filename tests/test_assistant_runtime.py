@@ -341,3 +341,34 @@ def test_adapter_errors_finish_the_run_without_exposing_private_details(monkeypa
             assert not services[APPS[0]].stops
 
     run_scenario(scenario)
+
+
+def test_runtime_provider_errors_log_bounded_metadata_without_changing_codes(monkeypatch, caplog):
+    from openai import BadRequestError
+
+    req = httpx.Request("POST", "https://provider.test/v1/responses")
+    resp = httpx.Response(400, request=req)
+    error = BadRequestError(
+        "secret-upstream-body",
+        response=resp,
+        body={"code": "invalid_model_param", "type": "invalid_request_error"},
+    )
+
+    async def output(*_args):
+        raise error
+        yield
+
+    async def scenario():
+        async with endpoint(monkeypatch, output) as (client, _services):
+            result = events(await client.post(path(), json=body()))
+            assert result[-1]["type"] == "RUN_ERROR"
+            assert result[-1]["code"] == "assistant_provider_unavailable"
+            assert "secret-upstream-body" not in str(result)
+
+    with caplog.at_level("WARNING", logger=runtime.__name__):
+        run_scenario(scenario)
+    assert "op=model_output" in caplog.text
+    assert "status=400" in caplog.text
+    assert "code=invalid_model_param" in caplog.text
+    assert "type=invalid_request_error" in caplog.text
+    assert "secret-upstream-body" not in caplog.text

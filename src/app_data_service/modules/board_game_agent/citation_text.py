@@ -13,6 +13,7 @@ Mirrors the client-side `citation_text_sanitizer.dart` contract so that:
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 
 _MAX_PENDING_MARKER_LENGTH = 128
 
@@ -61,6 +62,8 @@ _BRACKET_PREFIX_ALLOWED_RE = re.compile(
 
 _CITE_PREFIX_PARTIAL_RE = re.compile(r"^cite\s*:?\s*$")
 _CITE_PREFIX_RE = re.compile(r"^cite\s*:\s*")
+_PUA_CITE_HEAD_RE = re.compile(r"^[\uE000-\uF8FF]\s*cite", re.IGNORECASE)
+_PUA_SPLIT_RE = re.compile(r"[\uE000-\uF8FF\s,;、]+")
 _SEP_RE = re.compile(r"[,;、]")
 _DIGITS_1_3_RE = re.compile(r"^\d{1,3}$")
 _HEX_1_10_RE = re.compile(r"^[0-9a-fA-F]{1,10}$")
@@ -171,11 +174,48 @@ def _is_complete_removable_marker(text: str) -> bool:
     )
 
 
-def sanitize_citation_text(text: str) -> str:
+def _extract_marker_tokens(marker: str) -> list[str]:
+    if _DOUBLE_BRACKET_COMPLETE_RE.match(marker):
+        inner = marker[2:-2].strip()
+    elif _SINGLE_BRACKET_COMPLETE_RE.match(marker):
+        inner = marker[1:-1].strip()
+    elif _PUA_CITE_COMPLETE_RE.match(marker):
+        head = _PUA_CITE_HEAD_RE.match(marker)
+        if not head:
+            return []
+        return [
+            token
+            for token in _PUA_SPLIT_RE.split(marker[head.end() :])
+            if token and _EVIDENCE_ID_TOKEN_RE.match(token)
+        ]
+    else:
+        return []
+    prefix = _CITE_PREFIX_RE.match(inner)
+    if prefix:
+        inner = inner[prefix.end() :].strip()
+    if not inner:
+        return []
+    return [part.strip() for part in _SEP_RE.split(inner) if part.strip()]
+
+
+def _format_marker_replacement(marker: str, evidence_index: Mapping[str, int] | None) -> str:
+    if evidence_index is None:
+        return ""
+    seen: set[int] = set()
+    parts: list[str] = []
+    for token in _extract_marker_tokens(marker):
+        index = evidence_index.get(token)
+        if type(index) is int and index >= 1 and index not in seen:
+            seen.add(index)
+            parts.append(f"[{index}]")
+    return "".join(parts)
+
+
+def sanitize_citation_text(text: str, evidence_index: Mapping[str, int] | None = None) -> str:
     """Sanitize complete assistant text in a single idempotent pass."""
     if not text:
         return text
-    buf = CitationTextSanitizerBuffer()
+    buf = CitationTextSanitizerBuffer(evidence_index=evidence_index)
     head = buf.add(text)
     tail = buf.finish()
     return head + tail
@@ -184,7 +224,10 @@ def sanitize_citation_text(text: str) -> str:
 class CitationTextSanitizerBuffer:
     """Streaming citation marker sanitizer with a bounded tail buffer."""
 
-    def __init__(self) -> None:
+    def __init__(self, evidence_index: Mapping[str, int] | None = None) -> None:
+        self._evidence_index: dict[str, int] | None = (
+            dict(evidence_index) if evidence_index is not None else None
+        )
         self._pending: list[str] = []
         self._held_space = ""
         self._had_non_space_before_held_space = False
@@ -201,6 +244,10 @@ class CitationTextSanitizerBuffer:
         self._inline_code_ticks = 0
         self._tick_run = 0
         self._inline_code_prev_newline = False
+
+    def set_evidence_index(self, evidence_index: Mapping[str, int] | None) -> None:
+        """Attach or clear the confirmed evidence-ID to 1-based display index mapping."""
+        self._evidence_index = dict(evidence_index) if evidence_index is not None else None
 
     def add(self, chunk: str) -> str:
         if not chunk:
@@ -223,11 +270,9 @@ class CitationTextSanitizerBuffer:
         if self._pending:
             candidate = "".join(self._pending)
             self._pending.clear()
-            if (
-                _is_complete_removable_marker(candidate)
-                or _PUA_TRUNCATED_TAIL_RE.match(candidate)
-                or _PUA_CONTROL_START_RE.match(candidate)
-            ):
+            if _is_complete_removable_marker(candidate):
+                self._consume_marker(candidate, out)
+            elif _PUA_TRUNCATED_TAIL_RE.match(candidate) or _PUA_CONTROL_START_RE.match(candidate):
                 self._mark_removed()
             else:
                 self._emit_literal(candidate, out)
@@ -346,7 +391,7 @@ class CitationTextSanitizerBuffer:
                     self._emit_literal(current, out)
                     self._process_char(ch, out)
                     return
-                self._mark_removed()
+                self._consume_marker(current, out)
                 self._process_char(ch, out)
                 return
 
@@ -354,7 +399,7 @@ class CitationTextSanitizerBuffer:
             if len(nxt) <= _MAX_PENDING_MARKER_LENGTH:
                 if _PUA_CITE_COMPLETE_RE.match(nxt) or _DOUBLE_BRACKET_COMPLETE_RE.match(nxt):
                     self._pending.clear()
-                    self._mark_removed()
+                    self._consume_marker(nxt, out)
                     return
                 if _SINGLE_BRACKET_COMPLETE_RE.match(nxt):
                     self._pending.append(ch)
@@ -390,6 +435,13 @@ class CitationTextSanitizerBuffer:
         if len(self._fence_candidate) >= self._fence_length:
             self._fence_char = None
             self._fence_length = 0
+
+    def _consume_marker(self, marker: str, out: list[str]) -> None:
+        replacement = _format_marker_replacement(marker, self._evidence_index)
+        if replacement:
+            self._emit_literal(replacement, out)
+        else:
+            self._mark_removed()
 
     def _mark_removed(self) -> None:
         self._removed_since_last_emit = True

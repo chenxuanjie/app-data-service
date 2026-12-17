@@ -754,3 +754,149 @@ def test_s4_deterministic_ab_benchmark_stream_vs_buffered(monkeypatch):
         )
         assert s_ft < b_ft, (case_id, s_ft, b_ft)
     print("S4_AB_BENCHMARK_END")
+
+
+def test_citation_text_rewrites_confirmed_ids_and_matches_streaming_splits():
+    from app_data_service.modules.board_game_agent.citation_text import (
+        CitationTextSanitizerBuffer,
+        sanitize_citation_text,
+    )
+
+    idx = {"E01": 1, "E02": 2}
+    raw = (
+        "Draw skips turn [[E01]] next. "
+        "Combo [[E02, E01, E02, E99]] and [[E01]][[E02]] work. "
+        "Dropped [[E99]] word and dropped [[E98]]. "
+        "Single [E01] or PUA \ue200cite\ue202E02\ue202turn0search0\ue201. "
+        "Keep [E01](https://example.org) and [E01][ref] and `[[E01]]` and [1][2].\n"
+        "```\n[[E01]]\n```\n"
+        "Tail [E02]"
+    )
+    expected = (
+        "Draw skips turn [1] next. "
+        "Combo [2][1] and [1][2] work. "
+        "Dropped word and dropped. "
+        "Single [1] or PUA [2]. "
+        "Keep [E01](https://example.org) and [E01][ref] and `[[E01]]` and [1][2].\n"
+        "```\n[[E01]]\n```\n"
+        "Tail [2]"
+    )
+    rewritten = sanitize_citation_text(raw, evidence_index=idx)
+    assert rewritten == expected
+    assert sanitize_citation_text(rewritten, evidence_index=idx) == expected
+    assert sanitize_citation_text(rewritten) == expected
+
+    for step in (1, 2, 3, 5):
+        buf = CitationTextSanitizerBuffer()
+        buf.set_evidence_index(idx)
+        streamed = "".join(buf.add(raw[i : i + step]) for i in range(0, len(raw), step))
+        streamed += buf.finish()
+        assert streamed == expected
+
+    # Empty or None evidence_index strips all markers.
+    stripped = sanitize_citation_text("Text [[E01]] end.", evidence_index=None)
+    assert stripped == "Text end."
+    assert sanitize_citation_text("Text [[E01]] end.", evidence_index={}) == "Text end."
+
+
+@pytest.mark.parametrize(
+    ("header", "expect_inline", "expect_mode"),
+    [
+        ("stream-final-answer, inline-citations", True, "stream_verified"),
+        ("inline-citations", True, "buffered"),
+        ("stream-final-answer", False, "stream_verified"),
+    ],
+)
+def test_s4_inline_citations_and_passage_locators_end_to_end(
+    monkeypatch, header, expect_inline, expect_mode
+):
+    rect_1 = [{"page": 3, "x0": 0.1, "y0": 0.2, "x1": 0.9, "y1": 0.3}]
+
+    def search_with_locator(*_):
+        base = _two_evidence_search()
+        base["citations"][0]["rects"] = [dict(rect_1[0])]
+        base["citations"][0]["anchorText"] = "Attack ends"
+        return base
+
+    monkeypatch.setattr(rule_search, "search", search_with_locator)
+    monkeypatch.setattr(rule_search, "pin_revision", lambda _: 11)
+    monkeypatch.setattr(rule_search, "revalidate_citations", lambda *_: True)
+
+    sent: list[dict] = []
+    chosen: list[str] = []
+
+    def provider(request):
+        payload = json.loads(request.content)
+        sent.append(payload)
+        if len(sent) == 1:
+            return model_stream({"query": "attack"}, tool="search_game_rules", call_id="s1")
+        if len(sent) == 2:
+            eids = _extract_evidence_ids(payload)
+            # Confirm E01 (with locator) as [1], E02 as [2].
+            chosen[:] = [eids[0], eids[1]]
+            return model_stream({}, tool="open_rankings", call_id="nav_1")
+        if len(sent) == 3:
+            return model_stream(
+                {"answer_status": "answered", "used_evidence_ids": chosen},
+                tool="finalize_rule_evidence",
+                call_id="fin_1",
+            )
+        return _paced_text_stream(
+            [
+                f"跳过摸牌[[{chosen[0][:6]}",
+                f"{chosen[0][6:]}]]，下家两回合[[{chosen[1]}, {chosen[0]}, E99]]。",
+                " 忽略 [[E99]] 结尾。",
+            ],
+            delay=0.01,
+        )
+
+    async def scenario():
+        async with endpoint(monkeypatch, provider) as (client, service):
+            headers = {"X-Agent-Capabilities": header}
+            cmd = body("ic-1", thread="t-ic", navigation=True)
+            cmd["options"] = {"edition_id": "first", "effort": "high"}
+            events(await client.post(PATH, json=cmd, headers=headers))
+            paused = (await client.get(PATH + "/t-ic", headers=headers)).json()
+            assert paused["state"] == "waiting"
+
+            cont = resume("ic-2", paused["interrupt"]["id"], thread="t-ic")
+            parsed, _, _ = await _collect_sse_timed(client, cont, headers)
+            assert parsed[-1]["type"] == "RUN_FINISHED"
+            emitted = "".join(e["delta"] for e in parsed if e["type"] == "TEXT_MESSAGE_CONTENT")
+
+            if expect_inline:
+                expected = "跳过摸牌[1]，下家两回合[2][1]。 忽略 结尾。"
+            else:
+                expected = "跳过摸牌，下家两回合。 忽略 结尾。"
+            assert emitted == expected
+            assert service.recent_metrics[-1]["delivery_mode"] == expect_mode
+            assert sent[0]["max_output_tokens"] == 16384
+
+            final_system = next(
+                item["content"] for item in sent[-1]["input"] if item["role"] == "system"
+            )
+            if expect_inline:
+                assert "[[E...]]" in final_system
+            else:
+                assert "do not print internal evidence IDs or citation markers" in final_system
+
+            recovered = (await client.get(PATH + "/t-ic", headers=headers)).json()
+            assert recovered["text"] == expected
+            assert recovered["passages"][chosen[0]]["rects"] == rect_1
+            assert recovered["passages"][chosen[0]]["anchorText"] == "Attack ends"
+            assert all("rects" not in c and "anchorText" not in c for c in recovered["citations"])
+
+            replayed = events(await client.post(PATH, json=cont, headers=headers))
+            assert (
+                "".join(e["delta"] for e in replayed if e["type"] == "TEXT_MESSAGE_CONTENT")
+                == expected
+            )
+            replay_fin = next(
+                json.loads(e["content"])["data"]
+                for e in replayed
+                if e["type"] == "TOOL_CALL_RESULT" and e["toolCallId"] == "fin_1"
+            )
+            assert replay_fin["passages"][chosen[0]]["rects"] == rect_1
+            assert replay_fin["passages"][chosen[0]]["anchorText"] == "Attack ends"
+
+    asyncio.run(scenario())
