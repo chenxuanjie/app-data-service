@@ -6,6 +6,7 @@ import logging
 import math
 import os
 import re
+from collections import deque
 from contextlib import aclosing, asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -31,7 +32,7 @@ from ag_ui.core import (
 )
 from ag_ui.encoder import EventEncoder
 from ag_ui_langgraph import LangGraphAgent
-from fastapi import HTTPException, Response
+from fastapi import HTTPException, Request, Response
 from langchain_core.messages import AIMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langsmith import tracing_context
@@ -52,10 +53,13 @@ from .agent_runtime import (
     OPEN_RANKINGS,
     RUN_STEP_LIMIT,
     RUN_TIMEOUT_SECONDS,
+    UpstreamTimeoutError,
     build_agent,
     loomex_model,
+    run_metrics,
     run_stop,
 )
+from .citation_text import CitationTextSanitizerBuffer, sanitize_citation_text
 from .loomex import AGENT_MODELS
 from .rule_agent import FINALIZE, run_rules
 from .rule_search import AnswerMode
@@ -69,6 +73,37 @@ MAX_THREAD_RECORDS = 1024
 MAX_RUNS = 8
 MAX_TURNS_PER_THREAD = 32
 MAX_RESUMES_PER_TURN = 8
+DEFAULT_HEARTBEAT_SECONDS = 15.0
+SSE_HEARTBEAT_SECONDS: float | None = None
+TURN_TIMEOUT_SECONDS = 180.0
+COMMIT_RESERVE_SECONDS = 5.0
+SSE_HEARTBEAT_COMMENT = ": heartbeat\n\n"
+
+
+def _heartbeat_interval() -> float:
+    """Return SSE comment heartbeat interval in seconds, or 0.0 when disabled."""
+    if SSE_HEARTBEAT_SECONDS is not None:
+        value = float(SSE_HEARTBEAT_SECONDS)
+        return value if math.isfinite(value) and value > 0 else 0.0
+    raw = os.environ.get("APP_DATA_BOARD_AGENT_HEARTBEAT_SECONDS")
+    if raw is None or not raw.strip():
+        return DEFAULT_HEARTBEAT_SECONDS
+    lowered = raw.strip().lower()
+    if lowered in ("0", "false", "off", "no", "disabled"):
+        return 0.0
+    try:
+        parsed = float(lowered)
+    except ValueError:
+        return DEFAULT_HEARTBEAT_SECONDS
+    return parsed if math.isfinite(parsed) and parsed > 0 else 0.0
+
+
+def _correlation_id(request: Request | None, fallback: str) -> str:
+    if request is not None:
+        header = (request.headers.get("x-correlation-id") or "").strip()
+        if header and ID.fullmatch(header):
+            return header
+    return fallback
 
 
 class RunOptions(BaseModel):
@@ -119,6 +154,8 @@ class Thread:
     evidence: list = field(default_factory=list)
     rule_turn: dict = field(default_factory=dict)
     cancelled: bool = False
+    turn_started: float = 0.0
+    cancelled_runs: set[str] = field(default_factory=set)
 
     def snapshot(self):
         return {
@@ -146,6 +183,8 @@ class Thread:
             "evidence": self.evidence,
             "rule_turn": deepcopy(self.rule_turn),
             "cancelled": self.cancelled,
+            "turn_started": self.turn_started,
+            "cancelled_runs": sorted(self.cancelled_runs),
         }
 
     @classmethod
@@ -155,18 +194,28 @@ class Thread:
         for key in ("owner", "touched", "runs", "messages"):
             if key not in state:
                 raise ValueError("agent_checkpoint_fields")
+        cancelled_runs = state.get("cancelled_runs", [])
         if (
             not isinstance(state["owner"], str)
             or type(state["touched"]) not in (int, float)
             or not math.isfinite(state["touched"])
             or not isinstance(state["runs"], list)
             or not isinstance(state["messages"], list)
-            or any(not isinstance(item, str) for item in state["runs"] + state["messages"])
+            or not isinstance(cancelled_runs, list)
+            or any(
+                not isinstance(item, str)
+                for item in state["runs"] + state["messages"] + cancelled_runs
+            )
         ):
             raise ValueError("agent_checkpoint_fields")
         try:
             thread = cls(
-                **{**state, "runs": set(state["runs"]), "messages": set(state["messages"])}
+                **{
+                    **state,
+                    "runs": set(state["runs"]),
+                    "messages": set(state["messages"]),
+                    "cancelled_runs": set(cancelled_runs),
+                }
             )
         except TypeError:
             raise ValueError("agent_checkpoint_fields") from None
@@ -174,6 +223,8 @@ class Thread:
             not isinstance(thread.options, dict)
             or type(thread.expires) not in (int, float)
             or not math.isfinite(thread.expires)
+            or type(thread.turn_started) not in (int, float)
+            or not math.isfinite(thread.turn_started)
             or type(thread.resumes) is not int
             or not isinstance(thread.evidence, list)
             or not isinstance(thread.rule_turn, dict)
@@ -288,6 +339,7 @@ class AgentService:
         self.threads = {}
         self.storage = None
         self.lock = asyncio.Lock()
+        self.recent_metrics: deque[dict] = deque(maxlen=64)
         self.lifecycle = RecoveringService(
             "board_game_agent",
             self._initialize,
@@ -467,6 +519,8 @@ class AgentService:
             thread.runs.add(body.run_id)
         if body.messages:
             thread.turn = body.messages[0].id
+            thread.turn_started = now
+            thread.cancelled_runs.clear()
             thread.messages.add(thread.turn)
             thread.client_tool_names = [tool.name for tool in body.tools or ()]
             thread.options = body.options.model_dump(exclude_none=True) if body.options else {}
@@ -496,7 +550,40 @@ class AgentService:
             raise
         return thread
 
-    def _response(self, body, thread):
+    def _effective_run_timeout(self, body, thread, now: float) -> float:
+        single_limit = float(RUN_TIMEOUT_SECONDS)
+        if body.resume and thread.turn_started > 0:
+            remaining = float(TURN_TIMEOUT_SECONDS) - max(0.0, now - thread.turn_started)
+            return min(single_limit, remaining - float(COMMIT_RESERVE_SECONDS))
+        return single_limit
+
+    def _record_metrics(self, entry: dict) -> None:
+        self.recent_metrics.append(entry)
+        logger.info(
+            "board_agent corr=%s run_id=%s thread_id=%s mode=%s status=%s err=%s "
+            "elapsed_ms=%d first_event_ms=%s first_text_ms=%s missing=%s body_len=%d "
+            "models=%d model_ms=%d tools=%d tool_ms=%d retries=%d heartbeats=%d",
+            entry["correlation_id"],
+            entry["run_id"],
+            entry["thread_id"],
+            entry["delivery_mode"],
+            entry["status"],
+            entry["error_category"],
+            entry["elapsed_ms"],
+            entry["first_event_ms"],
+            entry["first_text_ms"],
+            entry["first_text_missing_reason"],
+            entry["body_len"],
+            entry["model_calls"],
+            entry["model_ms"],
+            entry["tool_calls"],
+            entry["tool_ms"],
+            entry["retries"],
+            entry["heartbeats"],
+        )
+
+    def _response(self, body, thread, *, correlation_id: str | None = None):
+        corr_id = correlation_id or body.run_id
         client_tools = thread.client_tool_names
         if body.resume and thread.pending_tool is None and not client_tools:
             client_tools = [OPEN_RANKINGS]  # Pending checkpoint from before multi-tool support.
@@ -532,27 +619,86 @@ class AgentService:
         terminal = None
         committed = False
         model_stop = asyncio.Event()
+        effective_timeout = self._effective_run_timeout(body, thread, time())
+        heartbeat_s = _heartbeat_interval()
 
         async def events():
             nonlocal terminal, committed
             started = monotonic()
             status = "cancelled"
+            error_category = None
             sent_start = False
-            text = []
+            text: list[str] = []
             first_text_ms = None
             first_event_ms = None
+            heartbeats = 0
+            body_len = 0
             stop_token = run_stop.set(model_stop)
             # Work on a copy. Only a committed terminal outcome publishes it.
             turn = deepcopy(thread.rule_turn) if thread.rule_turn else None
+            delivery_mode = "buffered" if turn is not None else "stream"
             rules_token = run_rules.set(turn)
+            metrics_state = {
+                "model_calls": 0,
+                "model_ms": 0,
+                "tool_calls": 0,
+                "tool_ms": 0,
+                "tool_stages": [],
+                "error_category": None,
+            }
+            metrics_token = run_metrics.set(metrics_state)
+            sanitizer = CitationTextSanitizerBuffer() if turn is None else None
+            last_text_message_id: str | None = None
             try:
+                if effective_timeout <= 0:
+                    raise TimeoutError("turn_deadline_exhausted")
+                deadline_at = started + effective_timeout
                 # Keep the deadline and tracing scopes inside the streaming
                 # task. Starlette writes each yielded event before the next one.
                 with tracing_context(enabled=False):
-                    async with asyncio.timeout(RUN_TIMEOUT_SECONDS):
-                        async with aclosing(adapter.run(body)) as source:
-                            async for event in source:
+                    async with aclosing(adapter.run(body)) as source:
+                        iterator = source.__aiter__()
+                        next_event: asyncio.Task | None = None
+                        try:
+                            while True:
+                                if next_event is None:
+                                    next_event = asyncio.create_task(iterator.__anext__())
+                                remaining = deadline_at - monotonic()
+                                if remaining <= 0:
+                                    raise TimeoutError("run_deadline_exhausted")
+                                wait_for = (
+                                    min(heartbeat_s, remaining) if heartbeat_s > 0 else remaining
+                                )
+                                done, _ = await asyncio.wait({next_event}, timeout=wait_for)
+                                if not done:
+                                    if monotonic() >= deadline_at:
+                                        raise TimeoutError("run_deadline_exhausted")
+                                    heartbeats += 1
+                                    yield SSE_HEARTBEAT_COMMENT
+                                    continue
+                                task = next_event
+                                next_event = None
+                                try:
+                                    event = task.result()
+                                except StopAsyncIteration:
+                                    break
                                 if isinstance(event, (RunFinishedEvent, RunErrorEvent)):
+                                    if sanitizer is not None:
+                                        tail = sanitizer.finish()
+                                        if tail:
+                                            if first_text_ms is None:
+                                                first_text_ms = round(
+                                                    (monotonic() - started) * 1000
+                                                )
+                                            text.append(tail)
+                                            body_len += len(tail)
+                                            yield encoder.encode(
+                                                TextMessageContentEvent(
+                                                    message_id=last_text_message_id
+                                                    or f"{body.run_id}-answer",
+                                                    delta=tail,
+                                                )
+                                            )
                                     terminal = event
                                     break
                                 if first_event_ms is None:
@@ -563,13 +709,40 @@ class AgentService:
                                     or event.type in ("MESSAGES_SNAPSHOT", "RAW")
                                 ):
                                     continue
-                                if event.type == "TEXT_MESSAGE_CONTENT":
+                                if event.type == "TEXT_MESSAGE_CONTENT" and sanitizer is not None:
+                                    last_text_message_id = event.message_id
+                                    clean_delta = sanitizer.add(event.delta)
+                                    if not clean_delta:
+                                        continue
                                     if first_text_ms is None:
                                         first_text_ms = round((monotonic() - started) * 1000)
                                     if len(text) >= 16384:
                                         raise ValueError("agent_response_budget")
-                                    text.append(event.delta)
+                                    text.append(clean_delta)
+                                    body_len += len(clean_delta)
+                                    yield encoder.encode(
+                                        event.model_copy(update={"delta": clean_delta})
+                                    )
+                                    continue
+                                if event.type == "TEXT_MESSAGE_END" and sanitizer is not None:
+                                    tail = sanitizer.finish()
+                                    if tail:
+                                        if first_text_ms is None:
+                                            first_text_ms = round((monotonic() - started) * 1000)
+                                        if len(text) >= 16384:
+                                            raise ValueError("agent_response_budget")
+                                        text.append(tail)
+                                        body_len += len(tail)
+                                        yield encoder.encode(
+                                            TextMessageContentEvent(
+                                                message_id=event.message_id, delta=tail
+                                            )
+                                        )
                                 yield encoder.encode(event)
+                        finally:
+                            if next_event is not None and not next_event.done():
+                                next_event.cancel()
+                                await asyncio.gather(next_event, return_exceptions=True)
                 if isinstance(terminal, RunFinishedEvent):
                     outcome = terminal.outcome
                     if (
@@ -589,13 +762,20 @@ class AgentService:
                             messages = state.checkpoint["channel_values"]["messages"]
                             last = messages[-1]
                             if isinstance(last, AIMessage) and not last.tool_calls:
-                                scoped_answer = last.text
+                                scoped_answer = sanitize_citation_text(last.text)
                             if turn.get("required") and not turn.get("final"):
                                 turn["error"] = turn.get("error", "rule_evidence_validation_failed")
+                                error_category = "evidence_validation_failed"
                                 scoped_answer = "规则依据校验失败，暂时无法给出裁定。"
                             text.append(scoped_answer)
                         async with self.lock:
                             if thread.stop.is_set():
+                                if thread.cancelled:
+                                    status = "cancelled"
+                                    error_category = "user_cancelled"
+                                else:
+                                    status = "client_disconnected"
+                                    error_category = "client_disconnected"
                                 return
                             previous = thread.snapshot()
                             thread.pending = None
@@ -604,7 +784,9 @@ class AgentService:
                             thread.paused_checkpoint = None
                             thread.finished_receipt = thread.receipt
                             thread.receipt = None
-                            thread.partial_text += "".join(text)
+                            thread.partial_text = sanitize_citation_text(
+                                thread.partial_text + "".join(text)
+                            )
                             confirmed = (turn or {}).get("final") if not paused_outcome else None
                             if turn is not None:
                                 thread.rule_turn = turn if paused_outcome else {}
@@ -649,42 +831,94 @@ class AgentService:
                             except (PostgresError, PoolTimeout, OSError):
                                 restored = Thread.restore(previous)
                                 thread.__dict__.update(restored.__dict__)
+                                error_category = "storage_error"
                                 raise
                             committed = True
                         if thread.options.get("transient"):
                             async with self.lock:
                                 await self._remove_thread(body.thread_id)
-                        status = "ok"
+                        status = "waiting" if paused_outcome else "ok"
                         if scoped_answer:
                             message_id = f"{body.run_id}-answer"
                             yield encoder.encode(
                                 TextMessageStartEvent(message_id=message_id, role="assistant")
                             )
+                            if first_text_ms is None:
+                                first_text_ms = round((monotonic() - started) * 1000)
+                            body_len += len(scoped_answer)
                             yield encoder.encode(
                                 TextMessageContentEvent(message_id=message_id, delta=scoped_answer)
                             )
                             yield encoder.encode(TextMessageEndEvent(message_id=message_id))
                         yield encoder.encode(terminal)
                         return
-                status = "agent_run_failed"
+                error_category = (
+                    error_category or metrics_state.get("error_category") or "protocol_error"
+                )
+                status = (
+                    "agent_timeout" if error_category == "upstream_timeout" else "agent_run_failed"
+                )
+            except UpstreamTimeoutError:
+                model_stop.set()
+                status = "agent_timeout"
+                error_category = "upstream_timeout"
             except TimeoutError:
                 model_stop.set()
                 status = "agent_timeout"
+                error_category = "run_timeout"
+            except asyncio.CancelledError:
+                if thread.cancelled:
+                    status = "cancelled"
+                    error_category = "user_cancelled"
+                else:
+                    status = "client_disconnected"
+                    error_category = "client_disconnected"
+                raise
             except Exception as error:
                 status = "agent_run_failed"
+                error_category = (
+                    error_category or metrics_state.get("error_category") or type(error).__name__
+                )
                 logger.warning("board_agent stream_error=%s", type(error).__name__)
             finally:
                 run_stop.reset(stop_token)
                 run_rules.reset(rules_token)
-                logger.info(
-                    "board_agent run_id=%s thread_id=%s status=%s elapsed_ms=%d"
-                    " first_event_ms=%s first_text_ms=%s",
-                    body.run_id,
-                    body.thread_id,
-                    status,
-                    (monotonic() - started) * 1000,
-                    first_event_ms,
-                    first_text_ms,
+                run_metrics.reset(metrics_token)
+                if first_text_ms is not None:
+                    missing_reason = None
+                elif status == "waiting":
+                    missing_reason = "tool_interrupt_waiting"
+                elif status == "cancelled" or error_category == "user_cancelled":
+                    missing_reason = "cancelled_before_text"
+                elif error_category == "client_disconnected":
+                    missing_reason = "disconnected_before_text"
+                elif status == "agent_timeout":
+                    missing_reason = "timeout_before_text"
+                elif status == "ok":
+                    missing_reason = "empty_answer"
+                else:
+                    missing_reason = "error_before_text"
+                self._record_metrics(
+                    {
+                        "correlation_id": corr_id,
+                        "thread_id": body.thread_id,
+                        "run_id": body.run_id,
+                        "delivery_mode": delivery_mode,
+                        "status": status,
+                        "error_category": error_category,
+                        "elapsed_ms": round((monotonic() - started) * 1000),
+                        "first_event_ms": first_event_ms,
+                        "first_text_ms": first_text_ms,
+                        "first_text_missing_reason": missing_reason,
+                        "body_len": body_len,
+                        "model_calls": metrics_state["model_calls"],
+                        "model_ms": metrics_state["model_ms"],
+                        "tool_calls": metrics_state["tool_calls"],
+                        "tool_ms": metrics_state["tool_ms"],
+                        "tool_stages": list(metrics_state["tool_stages"]),
+                        "retries": 1 if (turn or {}).get("repair_used") else 0,
+                        "heartbeats": heartbeats,
+                    }
                 )
             if not sent_start:
                 yield encoder.encode(RunStartedEvent(thread_id=body.thread_id, run_id=body.run_id))
@@ -707,52 +941,90 @@ class AgentService:
 
         return AgentStream(events(), thread.stop, model_stop, release)
 
-    def _replay(self, body, result):
+    def _replay(self, body, result, *, correlation_id: str | None = None):
+        corr_id = correlation_id or body.run_id
         encoder = EventEncoder()
         message_id = f"{body.run_id}-answer"
+        clean_text = sanitize_citation_text(result.get("text") or "")
 
         async def events():
-            yield encoder.encode(RunStartedEvent(thread_id=body.thread_id, run_id=body.run_id))
-            if call_id := result.get("finalizeCallId"):
-                receipt = {
-                    "replayMessageId": result["messageId"],
-                    "status": "succeeded",
-                    "code": "rule_evidence_finalized",
-                    "data": {
-                        key: result[key]
-                        for key in (
-                            "answerStatus",
-                            "publicationRevision",
-                            "usedEvidenceIds",
-                            "citations",
+            started = monotonic()
+            first_event_ms = round((monotonic() - started) * 1000)
+            first_text_ms = None
+            body_len = 0
+            try:
+                yield encoder.encode(RunStartedEvent(thread_id=body.thread_id, run_id=body.run_id))
+                if call_id := result.get("finalizeCallId"):
+                    receipt = {
+                        "replayMessageId": result["messageId"],
+                        "status": "succeeded",
+                        "code": "rule_evidence_finalized",
+                        "data": {
+                            key: result[key]
+                            for key in (
+                                "answerStatus",
+                                "publicationRevision",
+                                "usedEvidenceIds",
+                                "citations",
+                            )
+                        },
+                    }
+                    yield encoder.encode(
+                        ToolCallStartEvent(
+                            tool_call_id=call_id,
+                            tool_call_name=FINALIZE,
                         )
-                    },
-                }
-                yield encoder.encode(
-                    ToolCallStartEvent(
-                        tool_call_id=call_id,
-                        tool_call_name=FINALIZE,
                     )
-                )
-                yield encoder.encode(ToolCallEndEvent(tool_call_id=call_id))
-                yield encoder.encode(
-                    ToolCallResultEvent(
-                        message_id=f"{message_id}-evidence",
-                        role="tool",
-                        tool_call_id=call_id,
-                        content=json.dumps(receipt, ensure_ascii=False),
+                    yield encoder.encode(ToolCallEndEvent(tool_call_id=call_id))
+                    yield encoder.encode(
+                        ToolCallResultEvent(
+                            message_id=f"{message_id}-evidence",
+                            role="tool",
+                            tool_call_id=call_id,
+                            content=json.dumps(receipt, ensure_ascii=False),
+                        )
                     )
+                if clean_text:
+                    yield encoder.encode(
+                        TextMessageStartEvent(message_id=message_id, role="assistant")
+                    )
+                    first_text_ms = round((monotonic() - started) * 1000)
+                    body_len = len(clean_text)
+                    yield encoder.encode(
+                        TextMessageContentEvent(message_id=message_id, delta=clean_text)
+                    )
+                    yield encoder.encode(TextMessageEndEvent(message_id=message_id))
+                yield encoder.encode(RunFinishedEvent(thread_id=body.thread_id, run_id=body.run_id))
+            finally:
+                self._record_metrics(
+                    {
+                        "correlation_id": corr_id,
+                        "thread_id": body.thread_id,
+                        "run_id": body.run_id,
+                        "delivery_mode": "replay",
+                        "status": "ok",
+                        "error_category": None,
+                        "elapsed_ms": round((monotonic() - started) * 1000),
+                        "first_event_ms": first_event_ms,
+                        "first_text_ms": first_text_ms,
+                        "first_text_missing_reason": None
+                        if first_text_ms is not None
+                        else "empty_answer",
+                        "body_len": body_len,
+                        "model_calls": 0,
+                        "model_ms": 0,
+                        "tool_calls": 0,
+                        "tool_ms": 0,
+                        "tool_stages": [],
+                        "retries": 0,
+                        "heartbeats": 0,
+                    }
                 )
-            if result["text"]:
-                yield encoder.encode(TextMessageStartEvent(message_id=message_id, role="assistant"))
-                yield encoder.encode(
-                    TextMessageContentEvent(message_id=message_id, delta=result["text"])
-                )
-                yield encoder.encode(TextMessageEndEvent(message_id=message_id))
-            yield encoder.encode(RunFinishedEvent(thread_id=body.thread_id, run_id=body.run_id))
 
         return StreamingResponse(
-            events(), media_type="text/event-stream", headers={"Cache-Control": "no-store"}
+            events(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
         )
 
     def install(self, router, path):
@@ -769,10 +1041,11 @@ class AgentService:
             return {"status": "ready", "checkpoint": "postgres" if self.storage else "memory"}
 
         @router.post(path)
-        async def run(body: AgentInput, actor: AgentActor):
+        async def run(body: AgentInput, actor: AgentActor, request: Request):
             if self.graph is None:
                 raise HTTPException(503, "agent_unavailable")
             _validate(body)
+            corr_id = _correlation_id(request, body.run_id)
             async with self.lock:
                 if self.graph is None:
                     raise HTTPException(503, "agent_unavailable")
@@ -793,16 +1066,18 @@ class AgentService:
                     and existing.result
                     and existing.result["state"] == "completed"
                 ):
-                    return self._replay(body, existing.result)
+                    return self._replay(body, existing.result, correlation_id=corr_id)
                 try:
                     thread = await self._admit(body, actor.user_id)
                 except (PostgresError, PoolTimeout, OSError) as error:
                     logger.error("board_agent checkpoint_error=%s", type(error).__name__)
                     raise HTTPException(503, "agent_unavailable") from None
-            return self._response(body, thread)
+            return self._response(body, thread, correlation_id=corr_id)
 
         @router.get(path + "/{thread_id}")
-        async def status(thread_id: str, actor: AgentActor, response: Response):
+        async def status(thread_id: str, actor: AgentActor, request: Request, response: Response):
+            started = monotonic()
+            corr_id = _correlation_id(request, thread_id)
             response.headers["Cache-Control"] = "no-store"
             async with self.lock:
                 thread = self.threads.get(thread_id)
@@ -811,16 +1086,51 @@ class AgentService:
                 if thread.closed:
                     raise HTTPException(410, "agent_thread_closed")
                 if thread.active:
-                    return {"state": "running", "messageId": thread.turn}
-                if thread.pending and time() >= thread.expires:
+                    payload = {"threadId": thread_id, "state": "running", "messageId": thread.turn}
+                elif thread.pending and time() >= thread.expires:
                     try:
                         await self._cancel_turn(thread_id, thread)
                     except (PostgresError, PoolTimeout, OSError):
                         raise HTTPException(503, "agent_unavailable") from None
-                    return {"state": "expired", "messageId": thread.turn}
-                if thread.receipt is not None:
-                    return {**(thread.result or {}), "receipt": thread.receipt}
-                return thread.result or {"state": "idle"}
+                    payload = {"threadId": thread_id, "state": "expired", "messageId": thread.turn}
+                elif thread.receipt is not None:
+                    payload = {
+                        "threadId": thread_id,
+                        **(thread.result or {}),
+                        "receipt": thread.receipt,
+                    }
+                else:
+                    payload = {"threadId": thread_id, **(thread.result or {"state": "idle"})}
+                if isinstance(payload.get("text"), str):
+                    payload = {**payload, "text": sanitize_citation_text(payload["text"])}
+            elapsed_ms = round((monotonic() - started) * 1000)
+            body_text = payload.get("text") if isinstance(payload.get("text"), str) else ""
+            has_text = bool(body_text)
+            self._record_metrics(
+                {
+                    "correlation_id": corr_id,
+                    "thread_id": thread_id,
+                    "run_id": thread.active or thread.paused_run or "status",
+                    "delivery_mode": "recover",
+                    "status": str(payload.get("state") or "idle"),
+                    "error_category": None,
+                    "elapsed_ms": elapsed_ms,
+                    "first_event_ms": elapsed_ms,
+                    "first_text_ms": elapsed_ms if has_text else None,
+                    "first_text_missing_reason": None
+                    if has_text
+                    else f"state_{payload.get('state') or 'idle'}",
+                    "body_len": len(body_text),
+                    "model_calls": 0,
+                    "model_ms": 0,
+                    "tool_calls": 0,
+                    "tool_ms": 0,
+                    "tool_stages": [],
+                    "retries": 0,
+                    "heartbeats": 0,
+                }
+            )
+            return payload
 
         @router.post(path + "/{thread_id}/runs/{run_id}/cancel", status_code=204)
         async def cancel(thread_id: str, run_id: str, actor: AgentActor):
@@ -830,13 +1140,17 @@ class AgentService:
                     raise HTTPException(404, "agent_thread_not_found")
                 if thread.active == run_id:
                     thread.cancelled = True
+                    thread.cancelled_runs.add(run_id)
                     thread.stop.set()
                 elif thread.active is None and thread.paused_run == run_id:
+                    thread.cancelled_runs.add(run_id)
                     try:
                         await self._cancel_turn(thread_id, thread)
                     except (PostgresError, PoolTimeout, OSError) as error:
                         logger.error("board_agent checkpoint_error=%s", type(error).__name__)
                         raise HTTPException(503, "agent_unavailable") from None
+                elif run_id in thread.cancelled_runs:
+                    return Response(status_code=204)
                 else:
                     raise HTTPException(409, "agent_run_not_active")
             return Response(status_code=204)

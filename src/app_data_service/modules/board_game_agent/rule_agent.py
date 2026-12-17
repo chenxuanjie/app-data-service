@@ -48,8 +48,34 @@ def consume_repair(turn):
     return True
 
 
+def _chunk_key(group, chunk_id):
+    return f"{group}\x00{chunk_id}"
+
+
+def _same_conflict_scope(side_id_lists, candidates, expected_group=None):
+    groups = set()
+    rulesets = set()
+    for side in side_id_lists:
+        for key in side:
+            candidate = candidates.get(key)
+            if candidate is None:
+                return False
+            group = candidate.get("group")
+            if expected_group is not None and group != expected_group:
+                return False
+            if group is not None:
+                groups.add(group)
+            ruleset = candidate.get("rulesetId")
+            if ruleset:
+                rulesets.add(ruleset)
+    return len(groups) <= 1 and len(rulesets) <= 1
+
+
 def _register(turn, data):
     saved = turn.setdefault("candidates", {})
+    candidate_chunks = turn.setdefault("candidate_chunks", {})
+    chunk_evidence = turn.setdefault("chunk_evidence", {})
+    superseded_chunks = turn.setdefault("superseded_chunks", {})
     id_map = {}
     for citation in data["citations"]:
         old_id = citation["evidenceId"]
@@ -68,14 +94,158 @@ def _register(turn, data):
             if "evidenceId" in row:
                 row["evidenceId"] = id_map[row["evidenceId"]]
             row["evidenceIds"] = [id_map[key] for key in row.get("evidenceIds", [])]
+            chunk_id = row.get("chunkId")
+            group = row.get("group")
+            if chunk_id and group and field in ("official_matches", "community_matches"):
+                ckey = _chunk_key(group, chunk_id)
+                merged = list(dict.fromkeys([*chunk_evidence.get(ckey, []), *row["evidenceIds"]]))
+                chunk_evidence[ckey] = merged
+                for eid in row["evidenceIds"]:
+                    candidate_chunks.setdefault(eid, chunk_id)
+                if field == "official_matches" and row.get("overridesChunkIds"):
+                    sup = superseded_chunks.setdefault(group, [])
+                    for target_id in row["overridesChunkIds"]:
+                        if target_id not in sup:
+                            sup.append(target_id)
+
+    conflicts = turn.setdefault("conflicts", [])
+
+    def add_conflict(entry):
+        if entry not in conflicts:
+            conflicts.append(entry)
+
     for match in data["potential_conflicts"]:
-        sides = [
-            row["evidenceIds"]
-            for row in data["official_matches"]
-            if row["chunkId"] in match["candidateChunkIds"] and row["group"] == match["group"]
-        ]
-        if sides and sides not in turn.setdefault("conflicts", []):
-            turn["conflicts"].append(sides)
+        group = match["group"]
+        sup = set(superseded_chunks.get(group, ()))
+        sides = []
+        for chunk_id in match["candidateChunkIds"]:
+            if chunk_id in sup:
+                continue
+            ev_ids = list(chunk_evidence.get(_chunk_key(group, chunk_id), ()))
+            if ev_ids:
+                sides.append({"chunkId": chunk_id, "evidenceIds": ev_ids})
+        target_chunk = match.get("targetChunkId")
+        target_ids = (
+            list(chunk_evidence.get(_chunk_key(group, target_chunk), ())) if target_chunk else []
+        )
+        if len(sides) >= 2 and _same_conflict_scope(
+            [s["evidenceIds"] for s in sides], saved, expected_group=group
+        ):
+            add_conflict(
+                {
+                    "kind": "override",
+                    "group": group,
+                    "targetChunkId": target_chunk,
+                    "targetEvidenceIds": target_ids,
+                    "sides": sides,
+                }
+            )
+
+    for note in data["related_notes"]:
+        if note.get("kind") != "conflict" or note.get("resolved"):
+            continue
+        group = note.get("group")
+        if not group:
+            continue
+        sup = set(superseded_chunks.get(group, ()))
+        chunk_ids = [cid for cid in note.get("chunkIds", ()) if cid]
+        if len(chunk_ids) >= 2:
+            if any(cid in sup for cid in chunk_ids):
+                continue
+            sides = [
+                {
+                    "chunkId": cid,
+                    "evidenceIds": list(chunk_evidence.get(_chunk_key(group, cid), ())),
+                }
+                for cid in dict.fromkeys(chunk_ids)
+            ]
+            sides = [s for s in sides if s["evidenceIds"]]
+        elif not chunk_ids and len(note.get("evidenceIds", ())) >= 2:
+            sides = [
+                {"chunkId": candidate_chunks.get(eid), "evidenceIds": [eid]}
+                for eid in dict.fromkeys(note["evidenceIds"])
+            ]
+        else:
+            continue
+        if len(sides) >= 2 and _same_conflict_scope(
+            [s["evidenceIds"] for s in sides], saved, expected_group=group
+        ):
+            add_conflict(
+                {
+                    "kind": "note",
+                    "group": group,
+                    "targetChunkId": None,
+                    "targetEvidenceIds": [],
+                    "sides": sides,
+                }
+            )
+
+
+def _candidate_valid(candidate, revision, groups, mode):
+    return not (
+        candidate["publicationRevision"] != revision
+        or candidate["group"] not in groups
+        or (mode == "official_only" and candidate["sourceAuthority"] != "official")
+        or (mode != "smart_supplement" and candidate.get("sourceType") == "web_search")
+    )
+
+
+def _active_conflicts(turn, candidates, revision, groups, mode):
+    superseded_by_group = turn.get("superseded_chunks", {})
+    active = []
+    for raw in turn.get("conflicts", ()):
+        if isinstance(raw, dict):
+            group = raw.get("group")
+            if group not in groups:
+                continue
+            sup = set(superseded_by_group.get(group, ()))
+            kind = raw.get("kind", "override")
+            raw_sides = raw.get("sides", ())
+            if kind == "note" and any(s.get("chunkId") and s["chunkId"] in sup for s in raw_sides):
+                continue
+            side_sets = []
+            for side in raw_sides:
+                cid = side.get("chunkId")
+                if cid and cid in sup:
+                    continue
+                valid_ids = {
+                    eid
+                    for eid in side.get("evidenceIds", ())
+                    if eid in candidates
+                    and _candidate_valid(candidates[eid], revision, groups, mode)
+                }
+                if valid_ids:
+                    side_sets.append(valid_ids)
+            if len(side_sets) < 2 or len(set().union(*side_sets)) < 2:
+                continue
+            if not _same_conflict_scope(side_sets, candidates, expected_group=group):
+                continue
+            target_ids = {
+                eid
+                for eid in raw.get("targetEvidenceIds", ())
+                if eid in candidates and _candidate_valid(candidates[eid], revision, groups, mode)
+            }
+            affected = set().union(*side_sets) | target_ids
+            active.append((side_sets, affected))
+        elif isinstance(raw, list):
+            # Legacy list[list[str]] shape preserved for backwards compatibility.
+            side_sets = []
+            for side in raw:
+                valid_ids = {
+                    eid
+                    for eid in side
+                    if eid in candidates
+                    and _candidate_valid(candidates[eid], revision, groups, mode)
+                }
+                if valid_ids:
+                    side_sets.append(valid_ids)
+            if len(side_sets) < 2 or len(set().union(*side_sets)) < 2:
+                continue
+            if not _same_conflict_scope(side_sets, candidates):
+                continue
+            affected = set().union(*side_sets)
+            active.append((side_sets, affected))
+    return active
 
 
 def finalize(turn, status, evidence_ids):
@@ -91,21 +261,27 @@ def finalize(turn, status, evidence_ids):
     mode = turn["options"].get("answer_mode", "official_only")
     groups = {group["id"] for group in turn.get("groups", [])}
     invalid = any(
-        key not in candidates
-        or candidates[key]["publicationRevision"] != revision
-        or candidates[key]["group"] not in groups
-        or mode == "official_only"
-        and candidates[key]["sourceAuthority"] != "official"
-        or mode != "smart_supplement"
-        and candidates[key].get("sourceType") == "web_search"
+        key not in candidates or not _candidate_valid(candidates[key], revision, groups, mode)
         for key in ids
     )
-    if status == "conflict":
-        invalid |= len(ids) < 2 or any(
-            any(not set(side).intersection(ids) for side in conflict)
-            for conflict in turn.get("conflicts", [])
-        )
-    if invalid or status == "answered" and not ids:
+    active_conflicts = _active_conflicts(turn, candidates, revision, groups, mode)
+    id_set = set(ids)
+    relevant_conflicts = [entry for entry in active_conflicts if id_set & entry[1]]
+    if status == "answered":
+        invalid |= not ids or bool(relevant_conflicts)
+    elif status == "conflict":
+        if len(ids) < 2:
+            invalid = True
+        elif relevant_conflicts:
+            invalid |= any(
+                any(not (side & id_set) for side in side_sets)
+                for side_sets, _ in relevant_conflicts
+            )
+        else:
+            candidate_chunks = turn.get("candidate_chunks", {})
+            if all(key in candidate_chunks for key in ids):
+                invalid |= len({candidate_chunks[key] for key in ids}) < 2
+    if invalid:
         consume_repair(turn)
         return failed(turn.get("error", "invalid_rule_evidence"))
     finalized = {

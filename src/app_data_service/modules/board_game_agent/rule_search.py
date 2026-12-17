@@ -615,6 +615,8 @@ def _read(engine, options, *, query=None, section_ids=None, limit=5, toc=False):
                 for row in selected
                 if row["chunk_id"] in visible
             )
+            visible_rows = [row for row in rows if row["chunk_id"] in visible]
+            superseded = {target for row in visible_rows for target in row["overrides_chunk_ids"]}
             for row in notes:
                 if set(row["chunk_ids"]) - visible:
                     continue
@@ -629,21 +631,20 @@ def _read(engine, options, *, query=None, section_ids=None, limit=5, toc=False):
                     continue
                 ids = _cite(result, row, group, expansions, current_resources)
                 if len(ids) >= (2 if row["kind"] in ("diff", "conflict") else 1):
-                    result["related_notes"].append(
-                        {
-                            "noteId": row["note_id"],
-                            "kind": row["kind"],
-                            "summary": row["summary"],
-                            "detail": row["detail"],
-                            "evidenceIds": ids,
-                            "group": group.name,
-                        }
-                    )
+                    note_payload = {
+                        "noteId": row["note_id"],
+                        "kind": row["kind"],
+                        "summary": row["summary"],
+                        "detail": row["detail"],
+                        "evidenceIds": ids,
+                        "chunkIds": list(row["chunk_ids"]),
+                        "group": group.name,
+                    }
+                    if row["kind"] == "conflict":
+                        note_payload["resolved"] = bool(set(row["chunk_ids"]) & superseded)
+                    result["related_notes"].append(note_payload)
             result["potential_conflicts"].extend(
-                {**conflict, "group": group.name}
-                for conflict in _potential_conflicts(
-                    [row for row in rows if row["chunk_id"] in visible]
-                )
+                {**conflict, "group": group.name} for conflict in _potential_conflicts(visible_rows)
             )
         if toc and not result["sections"]:
             raise RuleSearchError("rules_unavailable", 404)

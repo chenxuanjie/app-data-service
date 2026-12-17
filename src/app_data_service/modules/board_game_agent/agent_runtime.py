@@ -22,7 +22,7 @@ from langchain_core.tools import StructuredTool, tool
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.types import interrupt
-from openai import OpenAIError
+from openai import APITimeoutError, OpenAIError
 from pydantic import BaseModel, ConfigDict, Field, create_model
 from sqlalchemy import Engine
 from sqlalchemy.exc import SQLAlchemyError
@@ -38,8 +38,15 @@ logger = logging.getLogger(__name__)
 OPEN_RANKINGS = "open_rankings"
 
 run_stop = ContextVar[asyncio.Event | None]("board_agent_run_stop", default=None)
+run_metrics = ContextVar[dict | None]("board_agent_run_metrics", default=None)
 RUN_TIMEOUT_SECONDS = 150
 RUN_STEP_LIMIT = 12
+
+
+class UpstreamTimeoutError(TimeoutError):
+    """Raised when the upstream model HTTP request times out before the turn deadline."""
+
+
 SYSTEM_PROMPT = (
     "You are the board-game app assistant. Reply in the user's language. "
     "For the app's top favorites, use get_favorite_rankings. For ties or filtered rankings, "
@@ -247,7 +254,31 @@ async def _freeze_rule_tools(request, handler):
             tool_call_id=request.tool_call["id"],
             status="error",
         )
-    return await handler(request)
+    metrics = run_metrics.get()
+    started = monotonic()
+    status = "ok"
+    try:
+        outcome = await handler(request)
+        if getattr(outcome, "status", None) == "error":
+            status = "error"
+        return outcome
+    except Exception:
+        status = "error"
+        raise
+    finally:
+        if metrics is not None:
+            elapsed_ms = round((monotonic() - started) * 1000)
+            metrics["tool_calls"] = metrics.get("tool_calls", 0) + 1
+            metrics["tool_ms"] = metrics.get("tool_ms", 0) + elapsed_ms
+            stages = metrics.setdefault("tool_stages", [])
+            if len(stages) < 32:
+                stages.append(
+                    {
+                        "name": request.tool_call.get("name", "unknown"),
+                        "elapsed_ms": elapsed_ms,
+                        "status": status,
+                    }
+                )
 
 
 @wrap_model_call
@@ -276,7 +307,8 @@ async def _confirm_rule_turn(request, handler):
                 system_message=SystemMessage(
                     content=(
                         "Call finalize_rule_evidence now. Confirm only evidence actually used. "
-                        "Use clarify or insufficient if the material "
+                        "Use conflict citing every relevant conflicting side when unresolved "
+                        "same-scope evidence conflicts, or clarify/insufficient if the material "
                         "cannot support a ruling."
                     )
                 ),
@@ -428,6 +460,9 @@ async def _client_tool_capability(request, handler):
         tool_choice=tool_choice,
     )
     started = monotonic()
+    metrics = run_metrics.get()
+    if metrics is not None:
+        metrics["model_calls"] = metrics.get("model_calls", 0) + 1
     try:
         stop = run_stop.get()
         if stop is None:
@@ -444,14 +479,24 @@ async def _client_tool_capability(request, handler):
             if not model_call.done():
                 model_call.cancel()
             await asyncio.gather(model_call, stopping, return_exceptions=True)
+    except (APITimeoutError, httpx.TimeoutException):
+        if metrics is not None:
+            metrics["error_category"] = "upstream_timeout"
+        logger.warning("board_agent model_error=upstream_timeout")
+        raise UpstreamTimeoutError("upstream_read_timeout") from None
     except (OpenAIError, ValueError) as error:
+        if metrics is not None:
+            metrics["error_category"] = "model_error"
         logger.warning("board_agent model_error=%s", type(error).__name__)
         raise RuntimeError("model_request_failed") from None
     finally:
+        provider_ms = round((monotonic() - started) * 1000)
+        if metrics is not None:
+            metrics["model_ms"] = metrics.get("model_ms", 0) + provider_ms
         logger.info(
             "board_agent model=%s provider_call_ms=%d",
             getattr(request.model, "model_name", type(request.model).__name__),
-            (monotonic() - started) * 1000,
+            provider_ms,
         )
 
 
