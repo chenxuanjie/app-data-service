@@ -1087,6 +1087,11 @@ class AgentService:
                                             "usedEvidenceIds", []
                                         ),
                                         "citations": thread.evidence,
+                                        **(
+                                            {"passages": confirmed["passages"]}
+                                            if (confirmed or {}).get("passages")
+                                            else {}
+                                        ),
                                         "evidenceError": thread.evidence_error,
                                     }
                                 thread.touched = time()
@@ -1251,7 +1256,9 @@ class AgentService:
                                 "publicationRevision",
                                 "usedEvidenceIds",
                                 "citations",
+                                "passages",
                             )
+                            if key in result
                         },
                     }
                     yield encoder.encode(

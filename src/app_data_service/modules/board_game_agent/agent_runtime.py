@@ -422,7 +422,9 @@ def _build_system_message(base_system, options, *, confirmed=None):
                 "printings require clarification. "
                 "Apply only supported overrides. If competing effects might apply, inspect their "
                 "conditions and report conflicts with both sources or ask for missing facts. "
-                "Call finalize_rule_evidence with the actual evidence IDs before writing a ruling. "
+                "Call finalize_rule_evidence with the actual evidence IDs before writing a ruling; "
+                "when helpful, also pass matched_quotes copying the exact short sentence or clause "
+                "adopted from each evidence passage's content. "
                 "When same-printing sources contradict and no printing-specific official ruling "
                 "resolves the contradiction, ensure you have retrieved the opposing passage or "
                 "conflict note (checking get_rule_toc if needed) so you have at least two "
@@ -450,7 +452,13 @@ def _build_system_message(base_system, options, *, confirmed=None):
                 f"Answer status: {confirmed.get('answerStatus')!r}. "
                 f"Confirmed evidence IDs: {list(confirmed.get('usedEvidenceIds', ()))!r}. "
                 "Write the final answer directly using only the confirmed evidence and status; "
-                "do not call any tools and do not print internal evidence IDs or citation markers."
+                "do not call any tools and do not print internal evidence IDs or citation markers. "
+                "The UI already displays structured citation cards with titles, printings, and "
+                "page numbers below your reply, so do not append a trailing source line, "
+                "reference list, or page footer (such as '依据：...' or '参考来源：...'), and do "
+                "not print raw .md/.pdf filenames. Mention authority or printing names inline "
+                "only when distinguishing official rules from designer/community rulings, "
+                "comparing printings, or explaining a conflict."
             )
         )
     return system
