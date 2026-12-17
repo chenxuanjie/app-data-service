@@ -11,7 +11,7 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 import sqlalchemy as sa
 
 from . import catalog_models as m
-from .catalog_import import MAX_FILE, digest_file, safe_path
+from .catalog_import import MAX_FILE, digest_file, identifier, safe_path
 from .catalog_objects import save_objects
 
 
@@ -111,7 +111,9 @@ def import_library(engine, plan, store, *, progress=None):
         for previous in c.execute(
             sa.select(m.batches).where(m.batches.c.source_hash == source_hash)
         ).mappings():
-            if all(current.get(key) == previous["id"] for key in ids):
+            if all(current.get(key) == previous["id"] for key in ids) and all(
+                eid not in current for eid in plan.retire_editions
+            ):
                 released = c.scalar(
                     sa.select(m.releases.c.revision).where(m.releases.c.batch_id == previous["id"])
                 )
@@ -140,9 +142,21 @@ def import_library(engine, plan, store, *, progress=None):
         )
         for table in m.DRAFT_TABLES:
             rows = [{"batch_id": batch, **row} for row in plan.rows[table.name]]
+            statement = table.insert()
+            if table is m.rule_chunks:
+                statement = statement.values(
+                    tsv_en=sa.func.to_tsvector(
+                        sa.literal_column("'english'::regconfig"),
+                        sa.bindparam("_search_document", type_=sa.Text),
+                    )
+                )
+                for row in rows:
+                    row["_search_document"] = " ".join(
+                        (row["title"], row["section_path"], row["content"], *row["search_tags"])
+                    )
             # Explicit, bounded groups avoid a huge multi-row statement.
             for offset in range(0, len(rows), 100):
-                c.execute(table.insert(), rows[offset : offset + 100])
+                c.execute(statement, rows[offset : offset + 100])
         for offset in range(0, len(plan.sources), 100):
             c.execute(
                 m.sources.insert(),
@@ -163,11 +177,23 @@ def import_library(engine, plan, store, *, progress=None):
     }
 
 
-def publish_library(engine, batch_id, store):
+def _normalize_retire(values):
+    if values is None:
+        return None
+    cleaned = [identifier(value) for value in values]
+    if len(cleaned) > 100:
+        raise ValueError("invalid_retire_editions")
+    if len(set(cleaned)) != len(cleaned):
+        raise ValueError("duplicate_retire_editions")
+    return sorted(cleaned)
+
+
+def publish_library(engine, batch_id, store, *, retire_editions=None):
     try:
         batch_id = UUID(str(batch_id))
     except ValueError as error:
         raise ValueError("invalid_library_batch") from error
+    explicit_retire = _normalize_retire(retire_editions)
     root = storage_root(store)
     with engine.connect() as c:
         batch = (
@@ -187,6 +213,11 @@ def publish_library(engine, batch_id, store):
             .mappings()
             .all()
         )
+    retired = (
+        explicit_retire
+        if explicit_retire is not None
+        else _normalize_retire(batch["report"].get("retire_editions") or [])
+    )
     for blob in blobs:
         path = safe_path(root, blob["storage_key"])
         if not path.is_file() or digest_file(path) != (blob["sha256"], blob["size"]):
@@ -210,14 +241,20 @@ def publish_library(engine, batch_id, store):
         )
         if not editions:
             raise ValueError("empty_library_batch")
-        if any(current.get(row["id"]) != base.get(row["id"]) for row in editions):
-            raise ValueError("library_draft_conflict_reimport_required")
         ids = [row["id"] for row in editions]
+        if set(ids).intersection(retired):
+            raise ValueError("cannot_retire_incoming_edition")
+        if any(current.get(row["id"]) != base.get(row["id"]) for row in editions) or any(
+            current.get(eid) != base.get(eid) for eid in retired
+        ):
+            raise ValueError("library_draft_conflict_reimport_required")
+        active_retired = [eid for eid in retired if eid in current]
+        excluded = [*ids, *active_retired]
         retained = (
             c.execute(
                 sa.select(m.editions)
                 .select_from(current_editions(current_revision))
-                .where(m.editions.c.id.not_in(ids))
+                .where(m.editions.c.id.not_in(excluded))
             )
             .mappings()
             .all()
@@ -253,7 +290,8 @@ def publish_library(engine, batch_id, store):
             m.entries.insert().from_select(
                 ["revision", "edition_id", "batch_id"],
                 sa.select(sa.literal(revision), m.entries.c.edition_id, m.entries.c.batch_id).where(
-                    m.entries.c.revision == current_revision, m.entries.c.edition_id.not_in(ids)
+                    m.entries.c.revision == current_revision,
+                    m.entries.c.edition_id.not_in(excluded),
                 ),
             )
         )
@@ -267,6 +305,10 @@ def publish_library(engine, batch_id, store):
         c.execute(
             m.changes.insert(),
             [
+                {"revision": revision, "edition_id": eid, "kind": "unpublish"}
+                for eid in active_retired
+            ]
+            + [
                 {
                     "revision": revision,
                     "edition_id": row["id"],
@@ -283,6 +325,7 @@ def publish_library(engine, batch_id, store):
         "published": True,
         "already_published": False,
         "entries": len(editions),
+        "retired_editions": active_retired,
     }
 
 
@@ -383,6 +426,44 @@ def detail(c, revision, row, locale):
         .all()
     )
     result["resources"] = [resource_data(r) for r in available]
+    default_ruleset = (
+        sa.select(m.rulesets.c.ruleset_id)
+        .where(
+            m.rulesets.c.batch_id == batch,
+            m.rulesets.c.edition_id == key,
+            m.rulesets.c.is_default,
+        )
+        .scalar_subquery()
+    )
+    result["expansions"] = [
+        {
+            **dict(expansion),
+            "resources": [
+                resource["id"]
+                for resource in result["resources"]
+                if resource["expansion_id"] == expansion["expansion_id"]
+            ],
+        }
+        for expansion in c.execute(
+            sa.select(
+                m.expansions.c.expansion_id,
+                m.expansions.c.kind,
+                m.expansions.c.titles,
+                m.expansions.c.aliases,
+                m.expansions.c.bgg_id,
+                m.expansions.c.release_year,
+                m.expansions.c.compatible_rulesets,
+                m.expansions.c.requires,
+                m.expansions.c.incompatible_with,
+                m.expansions.c.incompatibility_refs,
+                default_ruleset.label("default_ruleset"),
+                m.expansions.c.status,
+                m.expansions.c.linked_edition_id,
+            )
+            .where(m.expansions.c.batch_id == batch, m.expansions.c.edition_id == key)
+            .order_by(m.expansions.c.sort_order, m.expansions.c.expansion_id)
+        ).mappings()
+    ]
     visible = {r["id"] for r in available}
     relations = (
         c.execute(
@@ -395,7 +476,13 @@ def detail(c, revision, row, locale):
     )
     for resource in result["resources"]:
         resource["derived_from"] = [
-            r["source_reference"] for r in relations if r["resource_id"] == resource["id"]
+            r["source_reference"]
+            for r in relations
+            if r["resource_id"] == resource["id"]
+            and (
+                not r["source_reference"].startswith(resource["edition_id"] + ":source:")
+                or r["resolved_source_id"] in visible
+            )
         ]
     bindings = (
         c.execute(

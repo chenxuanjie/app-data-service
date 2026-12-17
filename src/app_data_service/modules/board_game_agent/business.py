@@ -63,8 +63,20 @@ class Preference(Record):
     nickname: str = Field(default="", max_length=80)
     voice_reply_enabled: bool = False
     assistant_mode: Literal["text_and_dictation", "realtime_voice"] = "text_and_dictation"
-    game_answer_mode: Literal["knowledge_only", "knowledge_then_direct"] = "knowledge_only"
-    global_answer_mode: Literal["knowledge_only", "knowledge_then_direct"] = "knowledge_then_direct"
+    game_answer_mode: Literal[
+        "knowledge_only",
+        "knowledge_then_direct",
+        "official_only",
+        "library_all",
+        "smart_supplement",
+    ] = "smart_supplement"
+    global_answer_mode: Literal[
+        "knowledge_only",
+        "knowledge_then_direct",
+        "official_only",
+        "library_all",
+        "smart_supplement",
+    ] = "smart_supplement"
     use_game_knowledge: bool = False
 
 

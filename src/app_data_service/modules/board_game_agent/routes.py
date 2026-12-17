@@ -19,7 +19,7 @@ from . import business
 from .agent_http import AgentService
 from .catalog_routes import install as install_catalog
 from .loomex import install_model_discovery
-from .rule_evidence import install as install_rule_evidence
+from .rule_search_routes import install as install_rule_search
 from .tv_online import install as install_tv_online
 from .tv_pairing import install as install_tv_pairing
 
@@ -34,7 +34,7 @@ def build_router(runtime):
     install_model_discovery(router, agent_path + "/models")
     agent.install(router, agent_path)
     install_catalog(router, runtime)
-    install_rule_evidence(router, runtime)
+    install_rule_search(router, runtime)
     install_tv_pairing(router, runtime)
     install_tv_online(router, runtime)
 

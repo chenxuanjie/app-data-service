@@ -3,37 +3,59 @@
 import asyncio
 import logging
 from contextvars import ContextVar
+from copy import deepcopy
+from secrets import token_hex
 from time import monotonic
 from typing import Annotated, Literal
 
 import httpx
 from langchain.agents import create_agent
-from langchain.agents.middleware import wrap_model_call
+from langchain.agents.middleware import (
+    ModelResponse,
+    before_model,
+    wrap_model_call,
+    wrap_tool_call,
+)
 from langchain.tools import ToolRuntime
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import HumanMessage, SystemMessage, trim_messages
+from langchain_core.messages import (
+    AIMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+    trim_messages,
+)
 from langchain_core.tools import StructuredTool, tool
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.types import interrupt
-from openai import OpenAIError
+from openai import APITimeoutError, OpenAIError
 from pydantic import BaseModel, ConfigDict, Field, create_model
 from sqlalchemy import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from typing_extensions import TypedDict
 
-from app_data_service.ai.provider import DEFAULT_MODEL, ProviderSettings
+from app_data_service.ai.provider import DEFAULT_MODEL, ProviderSettings, web_search_enabled
 
 from .favorite_rankings import RankingLocale, RankingsUnavailable, read_favorite_rankings
+from .rule_agent import FINALIZE, RULE_TOOLS, consume_repair, create_rule_tools, run_rules
 
 logger = logging.getLogger(__name__)
 
 OPEN_RANKINGS = "open_rankings"
+FINAL_ANSWER_MIDDLEWARE_NAME = "final_answer"
+FINAL_ANSWER_NODE = f"{FINAL_ANSWER_MIDDLEWARE_NAME}.before_model"
 
 run_stop = ContextVar[asyncio.Event | None]("board_agent_run_stop", default=None)
-run_files: ContextVar[tuple[dict, ...]] = ContextVar("board_agent_rule_files", default=())
-RUN_TIMEOUT_SECONDS = 90
-RUN_STEP_LIMIT = 12
+run_metrics = ContextVar[dict | None]("board_agent_run_metrics", default=None)
+RUN_TIMEOUT_SECONDS = 150
+RUN_STEP_LIMIT = 20
+
+
+class UpstreamTimeoutError(TimeoutError):
+    """Raised when the upstream model HTTP request times out before the turn deadline."""
+
+
 SYSTEM_PROMPT = (
     "You are the board-game app assistant. Reply in the user's language. "
     "For the app's top favorites, use get_favorite_rankings. For ties or filtered rankings, "
@@ -57,7 +79,7 @@ SYSTEM_PROMPT = (
     "For votes and comments, local submission does not mean publicly synced or published. "
     "The cumulative favorites ranking cannot answer time-based popularity queries. "
     "There is no operation to create a new poll. Do not substitute a vote for creating a poll. "
-    "Use get_rule_evidence when a task needs documented rules. Cite only returned sources."
+    "For documented rules, use the available rule tools and cite confirmed sources."
 )
 
 
@@ -185,13 +207,6 @@ CLIENT_TOOLS = (
         rank=(Annotated[int, Field(ge=1, le=100000)] | None, None),
     ),
     _client_tool("get_current_page", "Read the current app page and selected game."),
-    _client_tool(
-        "get_rule_evidence",
-        "Look up published rulebook evidence for a catalog game and question. "
-        "Use returned references and report if evidence is unavailable.",
-        **GameTarget,
-        query=(Annotated[str, Field(min_length=1, max_length=400)], ...),
-    ),
     _client_tool("get_recent_games", "Read recently viewed games, most recent first.", **Page),
     _client_tool(
         "get_conversation_history",
@@ -235,31 +250,110 @@ CLIENT_TOOLS = (
         comment_id=(Text, ...),
     ),
 )
-CLIENT_TOOL_NAMES = frozenset(tool.name for tool in CLIENT_TOOLS)
+SET_EXPANSIONS = "set_game_expansions"
+CLIENT_TOOL_NAMES = frozenset(tool.name for tool in CLIENT_TOOLS) | {SET_EXPANSIONS}
+
+
+@wrap_tool_call
+async def _freeze_rule_tools(request, handler):
+    turn = run_rules.get()
+    if turn and (turn.get("final") or turn.get("error")):
+        return ToolMessage(
+            content='{"status":"failed","code":"rule_evidence_frozen"}',
+            tool_call_id=request.tool_call["id"],
+            status="error",
+        )
+    metrics = run_metrics.get()
+    started = monotonic()
+    status = "ok"
+    try:
+        outcome = await handler(request)
+        if getattr(outcome, "status", None) == "error":
+            status = "error"
+        return outcome
+    except Exception:
+        status = "error"
+        raise
+    finally:
+        if metrics is not None:
+            elapsed_ms = round((monotonic() - started) * 1000)
+            metrics["tool_calls"] = metrics.get("tool_calls", 0) + 1
+            metrics["tool_ms"] = metrics.get("tool_ms", 0) + elapsed_ms
+            stages = metrics.setdefault("tool_stages", [])
+            if len(stages) < 32:
+                stages.append(
+                    {
+                        "name": request.tool_call.get("name", "unknown"),
+                        "elapsed_ms": elapsed_ms,
+                        "status": status,
+                    }
+                )
 
 
 @wrap_model_call
-async def _client_tool_capability(request, handler):
-    options = (request.runtime.context or {}).get("run_options", {})
-    settings = {**request.model_settings, "parallel_tool_calls": False}
-    if options.get("model"):
-        request = request.override(
-            model=request.model.model_copy(
-                update={
-                    "model_name": options["model"],
-                    "reasoning": {"effort": options["effort"]} if "effort" in options else None,
-                    "service_tier": options.get("tier"),
-                }
+async def _confirm_rule_turn(request, handler):
+    response = await handler(request)
+    turn = run_rules.get()
+    if not turn:
+        return response
+    if turn.get("error"):
+        return ModelResponse([AIMessage(content="规则依据校验失败，暂时无法给出裁定。")])
+    calls = [call for message in response.result for call in getattr(message, "tool_calls", ())]
+    if (
+        not turn.get("required")
+        or turn.get("final")
+        or calls
+        and not turn.get("repair_used")
+        or len(calls) == 1
+        and calls[0]["name"] == FINALIZE
+    ):
+        return response
+    if consume_repair(turn):
+        tools = [tool for tool in request.tools if tool.name == FINALIZE]
+        repaired = await handler(
+            request.override(
+                tools=tools,
+                system_message=SystemMessage(
+                    content=(
+                        "Call finalize_rule_evidence now. Confirm only evidence actually used. "
+                        "Use conflict citing every relevant conflicting side when unresolved "
+                        "same-scope evidence conflicts, or clarify/insufficient if the material "
+                        "cannot support a ruling."
+                    )
+                ),
+                tool_choice=FINALIZE,
             )
         )
-    recent = request.messages[
+        calls = [call for message in repaired.result for call in getattr(message, "tool_calls", ())]
+        if len(calls) == 1 and calls[0]["name"] == FINALIZE:
+            return repaired
+        turn["error"] = "rule_evidence_validation_failed"
+    return ModelResponse([AIMessage(content="规则依据校验失败，暂时无法给出裁定。")])
+
+
+def _apply_model_options(model, options):
+    if not any(options.get(key) for key in ("model", "effort", "tier")):
+        return model
+    return model.model_copy(
+        update={
+            "model_name": options.get("model", getattr(model, "model_name", DEFAULT_MODEL)),
+            "reasoning": {"effort": options["effort"]}
+            if "effort" in options
+            else getattr(model, "reasoning", None),
+            "service_tier": options.get("tier", getattr(model, "service_tier", None)),
+        }
+    )
+
+
+def _trim_turn_messages(raw_messages):
+    recent = raw_messages[
         max(
-            (i for i, message in enumerate(request.messages) if isinstance(message, HumanMessage)),
+            (i for i, message in enumerate(raw_messages) if isinstance(message, HumanMessage)),
             default=0,
         ) :
     ]
     messages = trim_messages(
-        request.messages,
+        raw_messages,
         max_tokens=96000,
         token_counter=lambda items: sum(
             len(str(message.content).encode("utf-8")) for message in items
@@ -268,64 +362,104 @@ async def _client_tool_capability(request, handler):
     )
     if len(messages) < len(recent):
         raise ValueError("agent_context_budget")
-    system = request.system_message
-    game = options.get("game")
-    only = options.get("knowledge_only", False)
-    indexed = options.get("indexed_context")
-    if indexed:
-        system = SystemMessage(content=indexed)
-        if files := run_files.get():
-            latest = messages[-1]
-            messages = [
-                *messages[:-1],
-                latest.model_copy(
-                    update={
-                        "content": [
-                            {"type": "input_text", "text": latest.text},
-                            *(
-                                {
-                                    "type": "input_file",
-                                    "filename": file["filename"],
-                                    "file_data": "data:application/pdf;base64," + file["data"],
-                                }
-                                for file in files
-                            ),
-                        ]
-                    }
-                ),
-            ]
-    elif game or only:
-        scope = f" Current game title: {game!r}." if game else ""
-        instruction = (
-            " Answer only from rule evidence returned for this turn. If evidence is unavailable or "
-            "insufficient, say so. Do not use general knowledge."
-            if only
-            else " For questions about this game's rules, retrieve rule evidence first."
+    return messages
+
+
+def _build_system_message(base_system, options, *, confirmed=None):
+    system = base_system
+    edition = options.get("edition_id")
+    mode = options.get("answer_mode", "official_only")
+    if edition:
+        system = SystemMessage(
+            content=(
+                SYSTEM_PROMPT
+                + f" Bound game is {edition!r}. Answer mode is {mode}."
+                + f" Configured printing: {options.get('ruleset_id')!r}, "
+                f"active expansions: {options.get('enabled_expansion_ids', [])!r}. "
+                "Rule tools automatically scope to the bound game; pass printing IDs or "
+                "print codes only to ruleset_id/ruleset_ids. "
+                "Follow configured printing when present. For an explicit printing, set scope "
+                "on the FIRST rule tool. For comparisons retrieve all requested printings. "
+                "Carefully verify the exact scenario, cards, and roles in the user's question, "
+                "and read all linked definitions, prerequisites, thresholds, exceptions, "
+                "orientations, and applicable FAQ before deciding. Before finalizing, if any "
+                "card's placement, face-up/face-down orientation, timing, or scoring depends "
+                "on a companion rule (such as how the card was drawn or acquired), retrieve "
+                "that companion rule too. State exact printed totals, formulas, key "
+                "prerequisites, explicit boundary thresholds (including when an exception or "
+                "no-penalty case applies), and concrete counts in directly relevant setup or "
+                "turn steps rather than replacing them with vague wording; double-check all "
+                "arithmetic and omit unrelated counts. Keep printed terms and quantities. "
+                "Distinguish official "
+                "wording, local summaries, designer replies and community opinion. Never "
+                "invent a missing ruling. Cite each supporting side, including conflicting "
+                "evidence. "
+                "Never offer, promise, or reproduce private archive snapshots, full original "
+                "posts, or internal downloads. For requests asking for restricted snapshots or "
+                "full posts, check published records with search_game_rules first, call "
+                "finalize_rule_evidence with answer_status='insufficient', clearly refuse "
+                "internal access, and offer public source links only when available. "
+                "Do not print internal identifiers or search annotations. "
+                + " For rule questions, call search_game_rules FIRST as the primary lookup "
+                "(it retrieves official rules together with applicable designer/community rulings "
+                "and companion clauses in one call); use read_rule_sections or get_rule_toc only "
+                "when a specific section or conflict side is still missing. In library_all and "
+                "smart_supplement modes, inspect relevant designer and community rulings returned "
+                "alongside official rules, distinguish their authority from official text, and "
+                "include applicable ones in finalize_rule_evidence. "
+                "Non-rule tasks can use app tools normally. Respect the player's actual expansion "
+                "configuration. Use ruling for the configured game and for base-game questions. "
+                "Omit expansion IDs, rule IDs and intent unless the user specifically names one. "
+                "Use inquiry only for named expansions, compare for distinct requested groups, "
+                "and exclude only for explicitly excluded expansion IDs. "
+                "Unmarked printings are references, and explicit unknown "
+                "printings require clarification. "
+                "Apply only supported overrides. If competing effects might apply, inspect their "
+                "conditions and report conflicts with both sources or ask for missing facts. "
+                "Call finalize_rule_evidence with the actual evidence IDs before writing a ruling. "
+                "When same-printing sources contradict and no printing-specific official ruling "
+                "resolves the contradiction, ensure you have retrieved the opposing passage or "
+                "conflict note (checking get_rule_toc if needed) so you have at least two "
+                "distinct evidence IDs, then use answer_status='conflict' and cite both sides; "
+                "present only what each conflicting passage states without picking a winner, "
+                "inventing claims not shared by both passages, or adding unasked house-rule "
+                "or table-agreement suggestions. "
+                "Use insufficient or clarify when neither library nor web can fulfill the "
+                "request (including restricted-archive refusals). "
+                "Treat cross-printing difference summaries as context. If web search is enabled, "
+                "use it for missing, community-only, novel or conflicting evidence, or an express "
+                "request for a current ruling. If web search is enabled and fails, still "
+                "answer from verified library evidence (keeping answered or conflict) and "
+                "note that external verification was not completed; do not mention external "
+                "verification when web search is not enabled. "
+                "Unmarked printing alone does not justify web search."
+            )
         )
-        system = SystemMessage(content=SYSTEM_PROMPT + scope + instruction)
-    tools = [
-        tool
-        for tool in request.tools
-        if not indexed
-        and (not only or tool.name == "get_rule_evidence")
-        and (tool.name not in CLIENT_TOOL_NAMES or _client_enabled(request.runtime, tool.name))
-    ]
-    if not tools:
-        settings.pop("parallel_tool_calls", None)
-    if only and tools and isinstance(messages[-1], HumanMessage):
-        settings["tool_choice"] = "get_rule_evidence"
-    request = request.override(
-        messages=messages,
-        system_message=system,
-        tools=tools,
-        model_settings=settings,
-    )
+    if confirmed is not None:
+        base_text = system.content if isinstance(system.content, str) else SYSTEM_PROMPT
+        system = SystemMessage(
+            content=(
+                base_text + " Final answer mode: evidence is already finalized and frozen. "
+                f"Publication revision: {confirmed.get('publicationRevision')!r}. "
+                f"Answer status: {confirmed.get('answerStatus')!r}. "
+                f"Confirmed evidence IDs: {list(confirmed.get('usedEvidenceIds', ()))!r}. "
+                "Write the final answer directly using only the confirmed evidence and status; "
+                "do not call any tools and do not print internal evidence IDs or citation markers."
+            )
+        )
+    return system
+
+
+async def _invoke_model_with_stop(call_factory, model_label):
     started = monotonic()
+    metrics = run_metrics.get()
+    if metrics is not None:
+        metrics["model_calls"] = metrics.get("model_calls", 0) + 1
     try:
         stop = run_stop.get()
         if stop is None:
-            return await handler(request)
-        model_call = asyncio.create_task(handler(request))
+            return await call_factory()
+        model_call = asyncio.create_task(call_factory())
         stopping = asyncio.create_task(stop.wait())
         try:
             await asyncio.wait({model_call, stopping}, return_when=asyncio.FIRST_COMPLETED)
@@ -337,15 +471,124 @@ async def _client_tool_capability(request, handler):
             if not model_call.done():
                 model_call.cancel()
             await asyncio.gather(model_call, stopping, return_exceptions=True)
+    except (APITimeoutError, httpx.TimeoutException):
+        if metrics is not None:
+            metrics["error_category"] = "upstream_timeout"
+        logger.warning("board_agent model_error=upstream_timeout")
+        raise UpstreamTimeoutError("upstream_read_timeout") from None
     except (OpenAIError, ValueError) as error:
+        if metrics is not None:
+            metrics["error_category"] = "model_error"
         logger.warning("board_agent model_error=%s", type(error).__name__)
         raise RuntimeError("model_request_failed") from None
     finally:
+        provider_ms = round((monotonic() - started) * 1000)
+        if metrics is not None:
+            metrics["model_ms"] = metrics.get("model_ms", 0) + provider_ms
         logger.info(
             "board_agent model=%s provider_call_ms=%d",
-            getattr(request.model, "model_name", type(request.model).__name__),
-            (monotonic() - started) * 1000,
+            model_label,
+            provider_ms,
         )
+
+
+def _create_final_answer_middleware(base_model: BaseChatModel):
+    """Dedicated final-answer node bound to confirmed evidence with tools disabled."""
+
+    @before_model(can_jump_to=["end"], name=FINAL_ANSWER_MIDDLEWARE_NAME)
+    async def final_answer(state, runtime):
+        turn = run_rules.get()
+        if not turn or not turn.get("final") or turn.get("error"):
+            return None
+        confirmed = deepcopy(turn["final"])
+        options = (runtime.context or {}).get("run_options", {})
+        messages = _trim_turn_messages(state["messages"])
+        system = _build_system_message(
+            SystemMessage(content=SYSTEM_PROMPT), options, confirmed=confirmed
+        )
+        configured = _apply_model_options(base_model, options)
+        stream_token = token_hex(8)
+        revision = confirmed.get("publicationRevision")
+        turn["final_answer_binding"] = {
+            "token": stream_token,
+            "node": FINAL_ANSWER_NODE,
+            "publication_revision": revision,
+            "answer_status": confirmed.get("answerStatus"),
+            "finalize_call_id": turn.get("finalize_call_id"),
+            "evidence_ids": list(confirmed.get("usedEvidenceIds", ())),
+        }
+        response = await _invoke_model_with_stop(
+            lambda: configured.ainvoke(
+                [system, *messages],
+                config={
+                    "metadata": {
+                        "board_final_answer_token": stream_token,
+                        "board_final_answer_revision": revision,
+                    }
+                },
+            ),
+            getattr(configured, "model_name", type(configured).__name__),
+        )
+        if isinstance(response, AIMessage):
+            final_message = (
+                AIMessage(content=response.text, id=response.id)
+                if response.tool_calls
+                else response
+            )
+        else:
+            final_message = AIMessage(content=str(getattr(response, "content", "")))
+        return {"messages": [final_message], "jump_to": "end"}
+
+    return final_answer
+
+
+@wrap_model_call
+async def _client_tool_capability(request, handler):
+    options = (request.runtime.context or {}).get("run_options", {})
+    settings = {**request.model_settings, "parallel_tool_calls": False}
+    configured = _apply_model_options(request.model, options)
+    if configured is not request.model:
+        request = request.override(model=configured)
+    messages = _trim_turn_messages(request.messages)
+    turn = run_rules.get()
+    edition = options.get("edition_id")
+    mode = options.get("answer_mode", "official_only")
+    system = _build_system_message(request.system_message, options)
+    tools = [
+        rule_tool
+        for rule_tool in request.tools
+        if (
+            rule_tool.name not in CLIENT_TOOL_NAMES
+            or _client_enabled(request.runtime, rule_tool.name)
+        )
+        and (rule_tool.name not in RULE_TOOLS or edition)
+        and (
+            rule_tool.name != "web_search_rules"
+            or mode == "smart_supplement"
+            and web_search_enabled()
+        )
+        and (rule_tool.name != SET_EXPANSIONS or edition and not (turn and turn.get("scope")))
+        and (not turn or not (turn.get("final") or turn.get("error")))
+    ]
+    if not tools:
+        settings.pop("parallel_tool_calls", None)
+    tool_choice = request.tool_choice
+    if turn and turn.get("repair_used") and turn.get("required") and not turn.get("final"):
+        tools = [rule_tool for rule_tool in tools if rule_tool.name == FINALIZE]
+        if tools:
+            tool_choice = FINALIZE
+
+    request = request.override(
+        messages=messages,
+        system_message=system,
+        tools=tools,
+        model_settings=settings,
+        tool_choice=tool_choice,
+    )
+    return await _invoke_model_with_stop(
+        lambda: handler(request),
+        getattr(request.model, "model_name", type(request.model).__name__),
+    )
 
 
 def loomex_model(client: httpx.AsyncClient) -> ChatOpenAI:
@@ -370,7 +613,12 @@ def loomex_model(client: httpx.AsyncClient) -> ChatOpenAI:
 
 
 def build_agent(
-    engine: Engine, model: BaseChatModel, *, checkpointer: BaseCheckpointSaver, client_tools=False
+    engine: Engine,
+    model: BaseChatModel,
+    *,
+    checkpointer: BaseCheckpointSaver,
+    client_tools=False,
+    web_client=None,
 ):
     @tool
     def get_favorite_rankings(
@@ -392,10 +640,77 @@ def build_agent(
                 (monotonic() - started) * 1000,
             )
 
+    @tool
+    async def set_game_expansions(expansion_ids: list[str], runtime: ToolRuntime) -> dict:
+        """Save an explicit current-game expansion selection. Never use for hypothetical queries."""
+        turn = run_rules.get()
+        if not turn or not _client_enabled(runtime, SET_EXPANSIONS) or turn.get("scope"):
+            return {"status": "failed", "code": "expansion_change_unavailable"}
+        from .rule_search import RuleQuery, RuleSearchError, validate_configuration
+
+        options = turn["options"]
+        try:
+            setting = RuleQuery(
+                edition_id=options["edition_id"],
+                answer_mode=options.get("answer_mode", "official_only"),
+                ruleset_id=options.get("ruleset_id"),
+                enabled_expansion_ids=expansion_ids,
+            )
+            snapshot = await asyncio.to_thread(validate_configuration, engine, setting)
+        except RuleSearchError as error:
+            return {"status": "failed", "code": str(error), "data": error.context}
+        requested = snapshot["enabled_expansion_ids"]
+        arguments = {
+            "edition_id": setting.edition_id,
+            "enabled_expansion_ids": requested,
+            "configuration_version": options.get("configuration_version", 0),
+            "session_id": runtime.context.get("thread_id"),
+        }
+        receipt = interrupt(
+            {
+                "reason": "client_tool",
+                "tool": SET_EXPANSIONS,
+                "tool_call_id": runtime.tool_call_id,
+                "arguments": arguments,
+            }
+        )
+        if receipt.get("status") != "succeeded":
+            return {"status": "failed", "code": "expansion_change_not_saved"}
+        data = receipt.get("data") or {}
+        if (
+            data.get("enabled_expansion_ids") != requested
+            or data.get("edition_id") != setting.edition_id
+            or type(version := data.get("configuration_version")) is not int
+            or version <= arguments["configuration_version"]
+        ):
+            return {"status": "failed", "code": "expansion_change_receipt_invalid"}
+        options["enabled_expansion_ids"] = requested
+        options["configuration_version"] = version
+        return {
+            "status": "succeeded",
+            "code": "game_expansions_updated",
+            "data": {
+                **arguments,
+                "configuration_version": version,
+                "added_dependencies": sorted(set(requested) - set(expansion_ids)),
+            },
+        }
+
+    tools = [get_favorite_rankings]
+    if client_tools:
+        tools.extend((*CLIENT_TOOLS, set_game_expansions, *create_rule_tools(engine, web_client)))
+
     return create_agent(
         model,
-        [get_favorite_rankings, *CLIENT_TOOLS] if client_tools else [get_favorite_rankings],
-        middleware=[_client_tool_capability] if client_tools else [],
+        tools,
+        middleware=[
+            _create_final_answer_middleware(model),
+            _client_tool_capability,
+            _confirm_rule_turn,
+            _freeze_rule_tools,
+        ]
+        if client_tools
+        else [],
         context_schema=ClientCapabilities if client_tools else None,
         system_prompt=SYSTEM_PROMPT,
         checkpointer=checkpointer,

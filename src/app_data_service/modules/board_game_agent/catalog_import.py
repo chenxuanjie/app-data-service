@@ -226,6 +226,7 @@ class LibraryPlan:
     sources: list = field(default_factory=list)
     errors: list = field(default_factory=list)
     warnings: list = field(default_factory=list)
+    retire_editions: list[str] = field(default_factory=list)
     _paths: dict = field(default_factory=dict)
     _json_bytes: int = 0
 
@@ -239,6 +240,7 @@ class LibraryPlan:
             "source_documents": len(self.sources),
             "sql_file_candidates": sum(f["sql_inline"] for f in self.files.values()),
             "sql_file_max_bytes": self.sql_file_max,
+            "retire_editions": list(self.retire_editions),
             "errors": list(self.errors),
             "warnings": list(self.warnings),
             "ready": not self.errors,
@@ -253,6 +255,7 @@ class LibraryPlan:
                 {
                     "rows": self.rows,
                     "sql_file_max_bytes": self.sql_file_max,
+                    "retire_editions": sorted(set(self.retire_editions)),
                     "source_files": sorted(self._paths.items()),
                     "sources": [{"path": s["path"], "sha256": s["sha256"]} for s in self.sources],
                     "files": [
@@ -312,7 +315,7 @@ class LibraryPlan:
         return digest
 
 
-def plan_library(source, selected=None, *, sql_file_max=DEFAULT_SQL_FILE_MAX):
+def plan_library(source, selected=None, *, sql_file_max=DEFAULT_SQL_FILE_MAX, compiler=None):
     original = Path(source)
     if original.is_symlink() or getattr(original, "is_junction", lambda: False)():
         raise ValueError("linked_source_root")
@@ -322,6 +325,14 @@ def plan_library(source, selected=None, *, sql_file_max=DEFAULT_SQL_FILE_MAX):
     if type(sql_file_max) is not int or not 0 <= sql_file_max <= 16 * 1024 * 1024:
         raise ValueError("sql_file_max_must_be_between_0_and_16_mib")
     plan = LibraryPlan(source, sql_file_max=sql_file_max)
+    if (source / "games").is_dir() and not (source / "assets/catalog.json").exists():
+        from .library_v2_import import load_v2
+
+        try:
+            return load_v2(plan, set(selected or ()), compiler)
+        except (OSError, ValueError) as error:
+            plan.errors.append(_input_error(error))
+            return plan
     try:
         catalog = plan.json_source("assets/catalog.json")
         known(catalog, {"version", "games"}, "catalog", plan)

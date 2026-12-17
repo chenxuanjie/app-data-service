@@ -103,6 +103,8 @@ def create_app(
                 "X-User-Agent",
                 "X-PowerSync-User-Agent",
                 "X-App-ID",
+                "X-Correlation-Id",
+                "X-Agent-Capabilities",
             ],
             allow_credentials=False,
         )

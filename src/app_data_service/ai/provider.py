@@ -58,16 +58,26 @@ def provider_key():
     ).strip()
 
 
+def web_search_enabled():
+    value = os.environ.get("APP_DATA_AI_WEB_SEARCH_ENABLED", "").strip().lower()
+    return value not in {"0", "false", "no", "off"}
+
+
 @dataclass(frozen=True)
 class ProviderSettings:
     key: str
     base_url: str
     model: str = DEFAULT_MODEL
     max_output_tokens: int = MAX_OUTPUT_TOKENS
+    web_search_enabled: bool = True
 
     @classmethod
     def from_env(cls):
-        return cls(provider_key(), loomex_base_url())
+        return cls(
+            provider_key(),
+            loomex_base_url(),
+            web_search_enabled=web_search_enabled(),
+        )
 
 
 def install_model_discovery(

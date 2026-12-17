@@ -448,32 +448,195 @@ def test_last_turn_can_resume_and_cancel_preserves_previous_checkpoint(monkeypat
     asyncio.run(scenario())
 
 
-def test_indexed_evidence_uses_agent_without_tools_or_durable_thread(monkeypatch):
-    payloads = []
+def test_client_supplied_rule_context_is_rejected(monkeypatch):
+    async def scenario():
+        async with endpoint(monkeypatch, lambda _: model_stream(["unused"])) as (client, service):
+            req = body("indexed")
+            req["options"] = {"indexed_context": "Caller provided evidence"}
+            response = await client.post(PATH, json=req)
+            assert response.status_code == 422
+            assert not service.threads
+
+    asyncio.run(scenario())
+
+
+def _evidence_fixture(*_):
+    return {
+        "revision": 7,
+        "groups": [{"id": "first/base", "ruleset_id": "first", "expansion_ids": []}],
+        "official_matches": [{"chunkId": "setup", "evidenceId": "E01", "evidenceIds": ["E01"]}],
+        "community_matches": [],
+        "web_matches": [],
+        "related_notes": [],
+        "potential_conflicts": [],
+        "citations": [
+            {
+                "evidenceId": "E01",
+                "sourceAuthority": "official",
+                "publicationRevision": 7,
+                "group": "first/base",
+                "title": "Example rulebook",
+            }
+        ],
+    }
+
+
+@pytest.mark.parametrize("mode", ["official_only", "library_all", "smart_supplement"])
+def test_rule_confirmation_emits_only_adopted_evidence_and_guarded_text(monkeypatch, mode):
+    from app_data_service.modules.board_game_agent import rule_search
+
+    monkeypatch.setattr(rule_search, "search", _evidence_fixture)
+    monkeypatch.setattr(rule_search, "pin_revision", lambda _: 7)
+    monkeypatch.setattr(rule_search, "revalidate_citations", lambda *_: True)
+    sent = []
+    evidence_ids = []
 
     def provider(request):
-        payloads.append(json.loads(request.content))
-        return model_stream(["fixture answer"])
+        payload = json.loads(request.content)
+        sent.append(payload)
+        if len(sent) == 1:
+            return model_stream({"query": "setup"}, tool="search_game_rules")
+        if len(sent) == 2:
+            tool_output = next(
+                item for item in payload["input"] if item["type"] == "function_call_output"
+            )
+            citation = json.loads(tool_output["output"])["data"]["citations"][0]
+            evidence_ids.append(citation["evidenceId"])
+            return model_stream(["unconfirmed draft"])
+        if len(sent) == 3:
+            return model_stream(
+                {"answer_status": "answered", "used_evidence_ids": evidence_ids * 2},
+                tool="finalize_rule_evidence",
+                call_id="call_2",
+            )
+        return model_stream(["confirmed answer"])
 
     async def scenario():
-        async with endpoint(monkeypatch, provider) as (client, service):
-            req = body("indexed")
-            req["options"] = {
-                "indexed_context": "Use published rule evidence.",
-                "transient": True,
-                "rule_files": [{"filename": "rules.pdf", "data": "JVBERi0xLjQK"}],
+        async with endpoint(monkeypatch, provider) as (client, _):
+            command = body("rules")
+            command["options"] = {
+                "edition_id": "first",
+                "answer_mode": mode,
+                "model": "gpt-6.1-terra",
+                "effort": "medium",
+                "tier": "fast",
+                "enabled_expansion_ids": ["a"],
             }
-            req["history"] = [
-                {"id": "before", "role": "user", "content": "Previous public question."},
+            stream = events(await client.post(PATH, json=command))
+            assert stream[-1]["type"] == "RUN_FINISHED", stream
+            assert not any("unconfirmed draft" in str(event) for event in stream)
+            assert [e["delta"] for e in stream if e["type"] == "TEXT_MESSAGE_CONTENT"] == [
+                "confirmed answer"
             ]
-            response = await client.post(PATH, json=req)
-            assert events(response)[-1]["type"] == "RUN_FINISHED"
-            assert not service.threads
-            assert not await service.saver.aget_tuple({"configurable": {"thread_id": "thread"}})
-        assert not payloads[0].get("tools")
-        assert "data:application/pdf;base64,JVBERi0xLjQK" in str(payloads[0]["input"])
-        assert "Use published rule evidence." in str(payloads[0]["input"])
-        assert "Previous public question." in str(payloads[0]["input"])
+            calls = {
+                e["toolCallId"]: e["toolCallName"] for e in stream if e["type"] == "TOOL_CALL_START"
+            }
+            assert calls["call_2"] == "finalize_rule_evidence"
+            receipt = next(
+                e for e in stream if e["type"] == "TOOL_CALL_RESULT" and e["toolCallId"] == "call_2"
+            )
+            assert json.loads(receipt["content"])["data"]["usedEvidenceIds"] == evidence_ids
+            status = (await client.get(PATH + "/thread")).json()
+            assert status["answerStatus"] == "answered" and status["publicationRevision"] == 7
+            assert status["usedEvidenceIds"] == evidence_ids and len(status["citations"]) == 1
+        tool_names = {t["name"] for t in sent[0]["tools"]}
+        assert ("web_search_rules" in tool_names) == (mode == "smart_supplement")
+        for tool in sent[0]["tools"]:
+            if tool["name"] in ("get_rule_toc", "search_game_rules", "read_rule_sections"):
+                assert "edition_id" not in tool["parameters"]["properties"]
+        assert sent[0]["model"] == "gpt-6.1-terra" and sent[0]["service_tier"] == "fast"
+        assert sent[0]["reasoning"]["effort"] == "medium"
+        assert not sent[-1].get("tools")
+
+    asyncio.run(scenario())
+
+
+def test_rule_confirmation_single_repair_and_no_results_on_failure(monkeypatch):
+    from app_data_service.modules.board_game_agent import rule_search
+
+    monkeypatch.setattr(rule_search, "search", _evidence_fixture)
+    monkeypatch.setattr(rule_search, "pin_revision", lambda _: 7)
+    monkeypatch.setattr(rule_search, "revalidate_citations", lambda *_: True)
+    responses = iter(
+        [
+            model_stream({"query": "setup"}, tool="search_game_rules"),
+            model_stream(
+                {"answer_status": "answered", "used_evidence_ids": ["E09"]},
+                tool="finalize_rule_evidence",
+                call_id="call_2",
+            ),
+            model_stream(["skipped confirmation"]),
+        ]
+    )
+
+    async def scenario():
+        async with endpoint(monkeypatch, lambda _: next(responses)) as (client, _):
+            command = body("rules")
+            command["options"] = {"edition_id": "first"}
+            stream = events(await client.post(PATH, json=command))
+            assert stream[-1]["type"] == "RUN_FINISHED", stream
+            assert "skipped confirmation" not in json.dumps(stream)
+            status = (await client.get(PATH + "/thread")).json()
+            assert status["evidenceError"] == "rule_evidence_validation_failed"
+            assert not status["citations"] and not status["answerStatus"]
+
+    asyncio.run(scenario())
+
+
+def test_rule_candidates_survive_client_interrupt_and_replay(monkeypatch):
+    from app_data_service.modules.board_game_agent import rule_search
+
+    monkeypatch.setattr(rule_search, "search", _evidence_fixture)
+    monkeypatch.setattr(rule_search, "pin_revision", lambda _: 7)
+    monkeypatch.setattr(rule_search, "revalidate_citations", lambda *_: True)
+    calls = []
+    selected = []
+
+    def provider(request):
+        payload = json.loads(request.content)
+        calls.append(payload)
+        if len(calls) == 1:
+            return model_stream({"query": "setup"}, tool="search_game_rules")
+        if len(calls) == 2:
+            selected.append(
+                next(
+                    json.loads(item["output"])["data"]["citations"][0]["evidenceId"]
+                    for item in payload["input"]
+                    if item["type"] == "function_call_output"
+                )
+            )
+            return model_stream({}, tool="open_rankings", call_id="nav_1")
+        if len(calls) == 3:
+            return model_stream(
+                {"answer_status": "answered", "used_evidence_ids": selected},
+                tool="finalize_rule_evidence",
+                call_id="final_1",
+            )
+        return model_stream(["Ruling after navigation."])
+
+    async def scenario():
+        async with endpoint(monkeypatch, provider) as (client, _):
+            command = body("rules", navigation=True)
+            command["options"] = {"edition_id": "first"}
+            first = events(await client.post(PATH, json=command))
+            assert first[-1]["type"] == "RUN_FINISHED", first
+            paused = (await client.get(PATH + "/thread")).json()
+            assert paused["state"] == "waiting"
+            continuation = resume("resume", paused["interrupt"]["id"])
+            second = events(await client.post(PATH, json=continuation))
+            assert second[-1]["type"] == "RUN_FINISHED", second
+            completed = (await client.get(PATH + "/thread")).json()
+            assert completed["usedEvidenceIds"] == selected
+            assert completed["publicationRevision"] == 7
+            assert completed["text"] == "Ruling after navigation."
+            assert len(calls) == 4
+            retry = events(await client.post(PATH, json=continuation))
+            assert retry[-1]["type"] == "RUN_FINISHED"
+            recorded = next(e for e in retry if e["type"] == "TOOL_CALL_RESULT")
+            assert recorded["toolCallId"] == completed["finalizeCallId"] == "final_1"
+            assert json.loads(recorded["content"])["data"]["usedEvidenceIds"] == selected
+            assert len(calls) == 4
+            assert (await client.get(PATH + "/thread")).json() == completed
 
     asyncio.run(scenario())
 
@@ -490,5 +653,63 @@ def test_deleted_threads_do_not_block_new_threads(monkeypatch):
             assert (await client.post(PATH, json=body("late", thread="old"))).status_code == 410
             second = await client.post(PATH, json=body("two", thread="new"))
             assert events(second)[-1]["type"] == "RUN_FINISHED"
+
+    asyncio.run(scenario())
+
+
+def test_web_search_env_toggle_hides_tool_in_smart_supplement(monkeypatch):
+    monkeypatch.setenv("APP_DATA_AI_WEB_SEARCH_ENABLED", "false")
+    sent = []
+
+    def provider(request):
+        sent.append(json.loads(request.content))
+        return model_stream(["No web search offered."])
+
+    async def scenario():
+        async with endpoint(monkeypatch, provider) as (client, _):
+            command = body("rules")
+            command["options"] = {"edition_id": "first", "answer_mode": "smart_supplement"}
+            stream = events(await client.post(PATH, json=command))
+            assert stream[-1]["type"] == "RUN_FINISHED", stream
+        tool_names = {t["name"] for t in sent[0]["tools"]}
+        assert "search_game_rules" in tool_names
+        assert "web_search_rules" not in tool_names
+
+    asyncio.run(scenario())
+
+
+def test_restricted_archive_refusal_finalizes_as_insufficient(monkeypatch):
+    from app_data_service.modules.board_game_agent import rule_search
+
+    monkeypatch.setattr(rule_search, "search", _evidence_fixture)
+    monkeypatch.setattr(rule_search, "pin_revision", lambda _: 7)
+    monkeypatch.setattr(rule_search, "revalidate_citations", lambda *_: True)
+    sent = []
+
+    def provider(request):
+        sent.append(json.loads(request.content))
+        if len(sent) == 1:
+            return model_stream({"query": "archive snapshot"}, tool="search_game_rules")
+        if len(sent) == 2:
+            return model_stream(
+                {"answer_status": "insufficient", "used_evidence_ids": []},
+                tool="finalize_rule_evidence",
+                call_id="call_refuse",
+            )
+        return model_stream(["Internal archive snapshots are not available."])
+
+    async def scenario():
+        async with endpoint(monkeypatch, provider) as (client, _):
+            command = body("archive")
+            command["options"] = {"edition_id": "first", "answer_mode": "library_all"}
+            stream = events(await client.post(PATH, json=command))
+            assert stream[-1]["type"] == "RUN_FINISHED", stream
+            status = (await client.get(PATH + "/thread")).json()
+            assert status["answerStatus"] == "insufficient"
+            assert status["citations"] == []
+            assert status["usedEvidenceIds"] == []
+        system_text = next(item["content"] for item in sent[0]["input"] if item["role"] == "system")
+        assert "private archive snapshots" in system_text
+        assert "answer_status='conflict'" in system_text
 
     asyncio.run(scenario())
