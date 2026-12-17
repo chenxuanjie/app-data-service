@@ -317,16 +317,22 @@ def _records(plan, record, prefix):
         if row["publish_file"]:
             bind(row, row["role"], resource_id)
     for row in docs.values():
-        _add_resource(
+        doc_kind = "faq" if row["content_type"] == "faq" else "knowledge"
+        resource_id = _add_resource(
             plan,
             key,
             prefix,
             row,
             family="rule",
-            kind="knowledge",
+            kind=doc_kind,
             publish=row["publish_reader_doc"],
             derived=row["derived_from"],
         )
+        if doc_kind == "faq" and row["publish_reader_doc"] and row["visibility"] == "public":
+            locale = {"zh-Hans": "zhHans", "zh-Hant": "zhHant"}.get(
+                row["language"], row["language"]
+            )
+            bind(row, "faq", resource_id, locale)
     for row in game["rulesets"]:
         source = sources[row["source_id"]]
         plan.rows[m.rulesets.name].append(

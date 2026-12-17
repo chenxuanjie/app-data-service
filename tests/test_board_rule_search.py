@@ -907,3 +907,127 @@ def test_rule_search_cite_emits_and_symmetrically_dedups_pdf_locators():
     assert rule_search._cite(
         rev, make_row([{**base_ref, "rects": rect_a}]), group, {}, resources
     ) == ["E02"]
+
+
+def test_library_v2_faq_rule_doc_publishes_as_faq_with_binding(tmp_path):
+    import hashlib
+
+    from app_data_service.modules.board_game_agent import (
+        catalog_import,
+        library_v2_import,
+    )
+    from app_data_service.modules.board_game_agent import (
+        catalog_models as m,
+    )
+
+    root = tmp_path / "games" / "ek"
+    (root / "raw").mkdir(parents=True)
+    (root / "rules").mkdir(parents=True)
+    pdf = b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n"
+    faq_md = b"# FAQ\n\n## Q1\nA1\n"
+    rule_md = b"# Rules\n\n## R1\nBody\n"
+    (root / "raw" / "manual.pdf").write_bytes(pdf)
+    (root / "rules" / "faq.md").write_bytes(faq_md)
+    (root / "rules" / "rules.md").write_bytes(rule_md)
+
+    def make_record(*, publish_faq: bool):
+        return {
+            "game": {
+                "id": "ek",
+                "slug": "exploding_kittens",
+                "edition_code": "orig",
+                "titles": {"zhHans": "炸弹猫咪", "en": "Exploding Kittens"},
+                "display": {
+                    "enabled": True,
+                    "sort_order": 1,
+                    "card_accent": "0xFF112233",
+                    "score": "7.0",
+                    "supported_players": [2, 5],
+                    "recommended_player": 4,
+                    "categories": ["party"],
+                    "locales": {"zhHans": {"title": "炸弹猫咪"}, "en": {"title": "EK"}},
+                },
+                "sources": [
+                    {
+                        "id": "en-2025",
+                        "file": "raw/manual.pdf",
+                        "kind": "rulebook",
+                        "authority": "official",
+                        "language": "en",
+                        "status": "available",
+                        "sha256": hashlib.sha256(pdf).hexdigest(),
+                        "visibility": "public",
+                        "publish_file": True,
+                        "ai_enabled": True,
+                    }
+                ],
+                "media": [],
+                "rule_docs": [
+                    {
+                        "id": "rules-en",
+                        "file": "rules/rules.md",
+                        "ruleset_ids": ["en-2025"],
+                        "language": "zh-Hans",
+                        "source_language": "en",
+                        "source_authority": "official",
+                        "content_origin": "local_translation",
+                        "content_type": "rule",
+                        "derived_from": ["en-2025"],
+                        "visibility": "public",
+                        "publish_reader_doc": False,
+                        "ai_enabled": True,
+                    },
+                    {
+                        "id": "official-faq",
+                        "file": "rules/faq.md",
+                        "ruleset_ids": ["unknown"],
+                        "language": "zh-Hans",
+                        "source_language": "en",
+                        "source_authority": "official",
+                        "content_origin": "local_summary",
+                        "content_type": "faq",
+                        "derived_from": ["en-2025"],
+                        "visibility": "public",
+                        "publish_reader_doc": publish_faq,
+                        "ai_enabled": True,
+                    },
+                ],
+                "rulesets": [
+                    {
+                        "id": "en-2025",
+                        "label": "EN 2025",
+                        "language": "en",
+                        "default": True,
+                        "aliases": [],
+                        "source_id": "en-2025",
+                    }
+                ],
+                "glossary": [],
+                "expansions": [],
+            },
+            "chunks": {},
+            "notes": {},
+            "alerts": [],
+            "expansion_relations": {},
+        }
+
+    plan_pub = catalog_import.LibraryPlan(tmp_path)
+    library_v2_import._records(plan_pub, make_record(publish_faq=True), "games/ek/")
+    by_id = {row["id"]: row for row in plan_pub.rows[m.resources.name]}
+    assert by_id["ek:rule:official-faq"]["document_type"] == "faq"
+    assert by_id["ek:rule:official-faq"]["visibility"] == "public"
+    assert by_id["ek:rule:rules-en"]["document_type"] == "knowledge"
+    assert by_id["ek:rule:rules-en"]["visibility"] == "archive"
+    assert any(
+        b["kind"] == "faq"
+        and b["locale"] == "zhHans"
+        and b["resource_id"] == "ek:rule:official-faq"
+        for b in plan_pub.rows[m.bindings.name]
+    )
+
+    plan_priv = catalog_import.LibraryPlan(tmp_path)
+    library_v2_import._records(plan_priv, make_record(publish_faq=False), "games/ek/")
+    by_id_priv = {row["id"]: row for row in plan_priv.rows[m.resources.name]}
+    assert by_id_priv["ek:rule:official-faq"]["document_type"] == "faq"
+    assert by_id_priv["ek:rule:official-faq"]["visibility"] == "archive"
+    assert not any(b["kind"] == "faq" for b in plan_priv.rows[m.bindings.name])
