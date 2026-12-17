@@ -3,6 +3,7 @@
 import asyncio
 import ipaddress
 import json
+import logging
 import os
 import re
 from dataclasses import dataclass
@@ -12,13 +13,16 @@ from urllib.parse import urlsplit
 import httpx
 from fastapi import HTTPException
 from fastapi.responses import JSONResponse
+from httpx import HTTPStatusError, TimeoutException
 
 from app_data_service.dependencies import Actor
 
+logger = logging.getLogger(__name__)
 MODEL_LIST_MAX_BYTES = 512 * 1024
 MAX_OUTPUT_TOKENS = 4096
 MODEL_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 _INTERNAL_LABEL_PATTERN = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_SAFE_ERROR_TOKEN_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 ReasoningEffort = Literal["automatic", "low", "medium", "high", "xhigh", "max"]
 ServiceTier = Literal["default", "fast"]
 GENERATION_OPTIONS = {"efforts": get_args(ReasoningEffort), "tiers": get_args(ServiceTier)}
@@ -26,6 +30,39 @@ GENERATION_OPTIONS = {"efforts": get_args(ReasoningEffort), "tiers": get_args(Se
 
 def is_valid_model_id(value: str | None) -> bool:
     return isinstance(value, str) and bool(MODEL_ID_PATTERN.fullmatch(value))
+
+
+def safe_error_details(error: BaseException) -> tuple[int | None, str | None, str | None]:
+    """Return bounded, non-secret (status_code, code, type) metadata for logs."""
+    status = getattr(error, "status_code", None)
+    if status is None:
+        status = getattr(getattr(error, "response", None), "status_code", None)
+    if type(status) is not int:
+        status = None
+    tokens: list[str | None] = []
+    for attr in ("code", "type"):
+        raw = getattr(error, attr, None)
+        if isinstance(raw, str):
+            trimmed = raw.strip()
+            tokens.append(
+                trimmed
+                if _SAFE_ERROR_TOKEN_PATTERN.fullmatch(trimmed)
+                and not trimmed.lower().startswith("sk-")
+                else None
+            )
+        else:
+            tokens.append(None)
+    return status, tokens[0], tokens[1]
+
+
+def _classify_upstream_status(status_code: int | None) -> tuple[int, str]:
+    if status_code in (401, 403):
+        return 502, "loomex_upstream_auth_failed"
+    if status_code == 429:
+        return 429, "loomex_upstream_unavailable"
+    if status_code is not None and 300 <= status_code < 500:
+        return 502, "loomex_upstream_bad_response"
+    return 503, "loomex_unavailable"
 
 
 def _is_private_or_loopback_http(hostname: str) -> bool:
@@ -127,8 +164,15 @@ async def fetch_models(provider: ProviderSettings, *, client=None, allowed_model
                 },
             ) as upstream,
         ):
-            if upstream.status_code == 429:
-                raise HTTPException(429, "loomex_upstream_unavailable")
+            if upstream.status_code >= 300:
+                http_status, detail = _classify_upstream_status(upstream.status_code)
+                logger.warning(
+                    "ai_provider op=fetch_models path=/models error=HTTPStatusError "
+                    "status=%s code=%s",
+                    upstream.status_code,
+                    detail,
+                )
+                raise HTTPException(http_status, detail)
             upstream.raise_for_status()
             body = bytearray()
             async for chunk in upstream.aiter_bytes():
@@ -158,7 +202,29 @@ async def fetch_models(provider: ProviderSettings, *, client=None, allowed_model
                 }
             )
         return models
-    except (httpx.HTTPError, TimeoutError):
+    except HTTPStatusError as error:
+        status, _, _ = safe_error_details(error)
+        http_status, detail = _classify_upstream_status(status)
+        logger.warning(
+            "ai_provider op=fetch_models path=/models error=%s status=%s code=%s",
+            type(error).__name__,
+            status,
+            detail,
+        )
+        raise HTTPException(http_status, detail) from None
+    except (TimeoutException, TimeoutError) as error:
+        logger.warning(
+            "ai_provider op=fetch_models path=/models error=%s status=None code=%s",
+            type(error).__name__,
+            "loomex_upstream_timeout",
+        )
+        raise HTTPException(504, "loomex_upstream_timeout") from None
+    except httpx.HTTPError as error:
+        logger.warning(
+            "ai_provider op=fetch_models path=/models error=%s status=None code=%s",
+            type(error).__name__,
+            "loomex_unavailable",
+        )
         raise HTTPException(503, "loomex_unavailable") from None
     finally:
         if owned:

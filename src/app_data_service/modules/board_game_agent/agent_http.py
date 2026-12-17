@@ -80,6 +80,7 @@ TURN_TIMEOUT_SECONDS = 180.0
 COMMIT_RESERVE_SECONDS = 5.0
 SSE_HEARTBEAT_COMMENT = ": heartbeat\n\n"
 STREAM_FINAL_CAPABILITY = "stream-final-answer"
+INLINE_CITATIONS_CAPABILITY = "inline-citations"
 DEFAULT_STREAM_FINAL_ANSWER = True
 STREAM_FINAL_ANSWER: bool | None = None
 
@@ -99,15 +100,26 @@ def _stream_final_answer_enabled() -> bool:
     return DEFAULT_STREAM_FINAL_ANSWER
 
 
-def _client_supports_stream_final(request: Request | None) -> bool:
+def _client_capabilities(request: Request | None) -> frozenset[str]:
     if request is None:
-        return False
+        return frozenset()
     raw = (request.headers.get("x-agent-capabilities") or "").strip()
     if not raw or len(raw) > 256:
-        return False
-    return STREAM_FINAL_CAPABILITY in {
-        token.strip().lower() for token in raw.split(",") if token.strip()
-    }
+        return frozenset()
+    return frozenset(token.strip().lower() for token in raw.split(",") if token.strip())
+
+
+def _client_supports_stream_final(request: Request | None) -> bool:
+    return STREAM_FINAL_CAPABILITY in _client_capabilities(request)
+
+
+def _build_evidence_index(confirmed: object) -> dict[str, int]:
+    if not isinstance(confirmed, dict):
+        return {}
+    used = confirmed.get("usedEvidenceIds")
+    if not isinstance(used, list):
+        return {}
+    return {eid: index for index, eid in enumerate(used, 1) if isinstance(eid, str) and eid}
 
 
 def _heartbeat_interval() -> float:
@@ -645,9 +657,11 @@ class AgentService:
         *,
         correlation_id: str | None = None,
         stream_final_answer: bool = False,
+        inline_citations: bool = False,
     ):
         corr_id = correlation_id or body.run_id
         allow_stream_final = bool(stream_final_answer and _stream_final_answer_enabled())
+        allow_inline_citations = bool(inline_citations)
         client_tools = thread.client_tool_names
         if body.resume and thread.pending_tool is None and not client_tools:
             client_tools = [OPEN_RANKINGS]  # Pending checkpoint from before multi-tool support.
@@ -666,6 +680,8 @@ class AgentService:
             "run_options": thread.options,
             "thread_id": body.thread_id,
         }
+        if allow_inline_citations:
+            configurable["inline_citations"] = True
         if checkpoint:
             configurable["checkpoint_id"] = checkpoint
         adapter = BoardGraphAdapter(
@@ -856,6 +872,10 @@ class AgentService:
                                             and not turn.get("error")
                                         ):
                                             finalize_result_forwarded = True
+                                            if allow_inline_citations:
+                                                sanitizer.set_evidence_index(
+                                                    _build_evidence_index(turn.get("final"))
+                                                )
                                         continue
                                     if (
                                         event.type.value.startswith("TOOL_CALL_")
@@ -989,12 +1009,21 @@ class AgentService:
                         emit_stream_suffix = ""
                         committed_delta_text = "".join(text)
                         parity_mismatch = False
+                        final_evidence_index: dict[str, int] | None = None
                         if turn is not None and not paused_outcome:
                             messages = state.checkpoint["channel_values"]["messages"]
                             last = messages[-1]
+                            if (
+                                allow_inline_citations
+                                and isinstance(turn.get("final"), dict)
+                                and not turn.get("error")
+                            ):
+                                final_evidence_index = _build_evidence_index(turn["final"])
                             scoped_answer = ""
                             if isinstance(last, AIMessage) and not last.tool_calls:
-                                scoped_answer = sanitize_citation_text(last.text)
+                                scoped_answer = sanitize_citation_text(
+                                    last.text, evidence_index=final_evidence_index
+                                )
                             if turn.get("required") and not turn.get("final"):
                                 turn["error"] = turn.get("error", "rule_evidence_validation_failed")
                                 error_category = "evidence_validation_failed"
@@ -1036,7 +1065,8 @@ class AgentService:
                                 thread.finished_receipt = thread.receipt
                                 thread.receipt = None
                                 thread.partial_text = sanitize_citation_text(
-                                    thread.partial_text + committed_delta_text
+                                    thread.partial_text + committed_delta_text,
+                                    evidence_index=final_evidence_index,
                                 )
                                 confirmed = (
                                     (turn or {}).get("final") if not paused_outcome else None
@@ -1373,11 +1403,13 @@ class AgentService:
                 except (PostgresError, PoolTimeout, OSError) as error:
                     logger.error("board_agent checkpoint_error=%s", type(error).__name__)
                     raise HTTPException(503, "agent_unavailable") from None
+            capabilities = _client_capabilities(request)
             return self._response(
                 body,
                 thread,
                 correlation_id=corr_id,
-                stream_final_answer=_client_supports_stream_final(request),
+                stream_final_answer=STREAM_FINAL_CAPABILITY in capabilities,
+                inline_citations=INLINE_CITATIONS_CAPABILITY in capabilities,
             )
 
         @router.get(path + "/{thread_id}")

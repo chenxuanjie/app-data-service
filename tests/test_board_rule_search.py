@@ -715,3 +715,195 @@ def test_publish_library_retire_editions_guards(db, tmp_path):
     publish_library(db.migrator, updated_b["batch_id"], store)
     with pytest.raises(ValueError, match="library_draft_conflict_reimport_required"):
         publish_library(db.migrator, draft_for_a["batch_id"], store, retire_editions=["old_b"])
+
+
+def test_v2_reference_validates_pdf_rects_and_anchor_text():
+    from app_data_service.modules.board_game_agent.library_v2_import import _reference
+
+    sources = {
+        "pub-pdf": {
+            "id": "pub-pdf",
+            "kind": "rulebook",
+            "status": "available",
+            "visibility": "public",
+            "ai_enabled": True,
+            "publish_file": True,
+            "sha256": "a" * 64,
+        },
+        "hidden-pdf": {
+            "id": "hidden-pdf",
+            "kind": "rulebook",
+            "status": "available",
+            "visibility": "public",
+            "ai_enabled": True,
+            "publish_file": False,
+            "sha256": "b" * 64,
+        },
+        "web-src": {
+            "id": "web-src",
+            "kind": "ruling",
+            "status": "available",
+            "visibility": "public",
+            "ai_enabled": True,
+            "publish_file": False,
+            "sha256": "c" * 64,
+        },
+    }
+    base_ref = {
+        "kind": "pdf",
+        "authority": "official",
+        "source_id": "pub-pdf",
+        "ruleset_id": "en",
+        "page_start": 2,
+        "page_end": 4,
+    }
+    valid = _reference(
+        {
+            **base_ref,
+            "rects": [
+                {"page": 2, "x0": 0, "y0": 0.1, "x1": 1, "y1": 0.5},
+                {"page": 4, "x0": 0.2, "y0": 0.3, "x1": 0.8, "y1": 0.9},
+            ],
+            "anchor_text": "  Draw two cards.  ",
+        },
+        sources,
+        "cabo",
+    )
+    assert valid["rects"] == [
+        {"page": 2, "x0": 0.0, "y0": 0.1, "x1": 1.0, "y1": 0.5},
+        {"page": 4, "x0": 0.2, "y0": 0.3, "x1": 0.8, "y1": 0.9},
+    ]
+    assert all(
+        type(rect[axis]) is float for rect in valid["rects"] for axis in ("x0", "y0", "x1", "y1")
+    )
+    assert valid["anchor_text"] == "Draw two cards."
+
+    good_rect = {"page": 2, "x0": 0.1, "y0": 0.1, "x1": 0.5, "y1": 0.5}
+    assert len(_reference({**base_ref, "rects": [good_rect] * 12}, sources, "cabo")["rects"]) == 12
+    assert (
+        _reference({**base_ref, "anchor_text": " " + "x" * 160 + " "}, sources, "cabo")[
+            "anchor_text"
+        ]
+        == "x" * 160
+    )
+
+    invalid_rects = [
+        None,
+        "not-a-list",
+        [],
+        [good_rect] * 13,
+        ["not-a-dict"],
+        {k: v for k, v in good_rect.items() if k != "y1"},
+        {**good_rect, "extra": 1},
+        {**good_rect, "page": 1},
+        {**good_rect, "page": 5},
+        {**good_rect, "page": True},
+        {**good_rect, "page": 2.0},
+        {**good_rect, "x0": True},
+        {**good_rect, "x0": float("nan")},
+        {**good_rect, "x1": float("inf")},
+        {**good_rect, "y0": float("-inf")},
+        {**good_rect, "x0": -0.01},
+        {**good_rect, "x1": 1.01},
+        {**good_rect, "x0": 0.5, "x1": 0.5},
+        {**good_rect, "x0": 0.6, "x1": 0.5},
+        {**good_rect, "y0": 0.5, "y1": 0.5},
+        {**good_rect, "y0": 0.6, "y1": 0.5},
+    ]
+    for bad in invalid_rects:
+        payload = bad if not isinstance(bad, dict) else [bad]
+        with pytest.raises(ValueError, match="library_v2_invalid_evidence_rects"):
+            _reference({**base_ref, "rects": payload}, sources, "cabo")
+
+    with pytest.raises(ValueError, match="library_v2_invalid_evidence_rects"):
+        _reference(
+            {k: v for k, v in base_ref.items() if k != "page_end"} | {"rects": [good_rect]},
+            sources,
+            "cabo",
+        )
+
+    for bad_anchor in (None, 123, "", "   ", "x" * 161):
+        with pytest.raises(ValueError, match="library_v2_invalid_evidence_anchor_text"):
+            _reference({**base_ref, "anchor_text": bad_anchor}, sources, "cabo")
+
+    with pytest.raises(ValueError, match="library_v2_invalid_evidence_locator"):
+        _reference({**base_ref, "source_id": "hidden-pdf", "rects": [good_rect]}, sources, "cabo")
+
+    with pytest.raises(ValueError, match="library_v2_invalid_evidence_locator"):
+        _reference(
+            {
+                "kind": "web_post",
+                "authority": "community",
+                "source_id": "web-src",
+                "permalink": "https://example.org/p/1",
+                "anchor_text": "hello",
+            },
+            sources,
+            "cabo",
+        )
+
+
+def test_rule_search_cite_emits_and_symmetrically_dedups_pdf_locators():
+    group = rule_search.Group("en/ruling", "en", "EN", (), False, ())
+    base_ref = {
+        "kind": "pdf",
+        "authority": "official",
+        "source_type": "rulebook",
+        "source_id": "manual",
+        "resource_id": "g:source:manual",
+        "file_sha256": "a" * 64,
+        "page_start": 3,
+        "page_end": 3,
+    }
+    rect_a = [{"page": 3, "x0": 0.1, "y0": 0.1, "x1": 0.9, "y1": 0.2}]
+    rect_b = [{"page": 3, "x0": 0.1, "y0": 0.5, "x1": 0.9, "y1": 0.6}]
+
+    def make_row(refs):
+        return {
+            "expansion_id": None,
+            "ruleset_ids": ["en"],
+            "title": "Setup",
+            "content_origin": "local_summary",
+            "language": "en",
+            "source_language": "en",
+            "section_path": "Setup",
+            "evidence_refs": refs,
+        }
+
+    resources = {"g:source:manual": {"id": "g:source:manual", "ai_enabled": True}}
+
+    # With locator first, then without locator -> must stay distinct (symmetric dedup).
+    result = {"revision": 9, "citations": []}
+    ids_with = rule_search._cite(
+        result,
+        make_row([{**base_ref, "rects": rect_a, "anchor_text": "Draw"}]),
+        group,
+        {},
+        resources,
+    )
+    ids_same = rule_search._cite(
+        result,
+        make_row([{**base_ref, "rects": [dict(rect_a[0])], "anchor_text": "Draw"}]),
+        group,
+        {},
+        resources,
+    )
+    ids_plain = rule_search._cite(result, make_row([base_ref]), group, {}, resources)
+    ids_other = rule_search._cite(
+        result, make_row([{**base_ref, "rects": rect_b}]), group, {}, resources
+    )
+    assert ids_with == ids_same == ["E01"]
+    assert ids_plain == ["E02"]
+    assert ids_other == ["E03"]
+    assert result["citations"][0]["rects"] == rect_a
+    assert result["citations"][0]["anchorText"] == "Draw"
+    assert "rects" not in result["citations"][1]
+    assert "anchorText" not in result["citations"][1]
+    assert result["citations"][2]["rects"] == rect_b
+
+    # Reverse order (plain first, then with locator) -> also distinct.
+    rev = {"revision": 9, "citations": []}
+    assert rule_search._cite(rev, make_row([base_ref]), group, {}, resources) == ["E01"]
+    assert rule_search._cite(
+        rev, make_row([{**base_ref, "rects": rect_a}]), group, {}, resources
+    ) == ["E02"]

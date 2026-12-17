@@ -152,3 +152,65 @@ def test_provider_unconfigured_without_base_url(monkeypatch):
     monkeypatch.delenv("APP_DATA_AI_BASE_URL", raising=False)
     monkeypatch.delenv("APP_DATA_BOARD_LOOMEX_BASE_URL", raising=False)
     assert not loomex.provider_configured()
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected_status", "expected_detail"),
+    [
+        (401, 502, "loomex_upstream_auth_failed"),
+        (403, 502, "loomex_upstream_auth_failed"),
+        (302, 502, "loomex_upstream_bad_response"),
+        (400, 502, "loomex_upstream_bad_response"),
+        (404, 502, "loomex_upstream_bad_response"),
+        (429, 429, "loomex_upstream_unavailable"),
+        (500, 503, "loomex_unavailable"),
+        (503, 503, "loomex_unavailable"),
+        ("read_timeout", 504, "loomex_upstream_timeout"),
+        ("timeout_error", 504, "loomex_upstream_timeout"),
+        ("connect_error", 503, "loomex_unavailable"),
+        ("status_error_401", 502, "loomex_upstream_auth_failed"),
+    ],
+)
+def test_fetch_models_classifies_upstream_errors_and_logs_safely(
+    monkeypatch, caplog, outcome, expected_status, expected_detail
+):
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    secret_body = "super-secret-upstream-body"
+    secret_key = "sk-fixture-secret-value"
+    base_url = "https://secret-host.invalid/v1"
+
+    def handle(request):
+        if outcome == "read_timeout":
+            raise httpx.ReadTimeout(secret_body, request=request)
+        if outcome == "timeout_error":
+            raise TimeoutError(secret_body)
+        if outcome == "connect_error":
+            raise httpx.ConnectError(secret_body, request=request)
+        if outcome == "status_error_401":
+            resp = httpx.Response(401, request=request, text=secret_body)
+            raise httpx.HTTPStatusError(secret_body, request=request, response=resp)
+        return httpx.Response(outcome, json={"error": secret_body})
+
+    # Verify compatibility with SimpleNamespace missing HTTPStatusError / TimeoutException.
+    monkeypatch.setattr(
+        loomex,
+        "httpx",
+        SimpleNamespace(
+            AsyncClient=lambda **kw: CLIENT(transport=httpx.MockTransport(handle), **kw),
+            HTTPError=httpx.HTTPError,
+        ),
+    )
+    settings = loomex.ProviderSettings(secret_key, base_url)
+    with caplog.at_level("WARNING", logger=loomex.__name__):
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(loomex.fetch_models(settings))
+    assert exc_info.value.status_code == expected_status
+    assert exc_info.value.detail == expected_detail
+    assert secret_body not in str(exc_info.value.detail)
+    assert secret_body not in caplog.text
+    assert secret_key not in caplog.text
+    assert "secret-host.invalid" not in caplog.text
+    assert f"code={expected_detail}" in caplog.text

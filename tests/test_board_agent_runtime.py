@@ -2,9 +2,12 @@ import asyncio
 import json
 
 import httpx
+import pytest
 from langgraph.checkpoint.memory import InMemorySaver
+from openai import APIConnectionError, BadRequestError
 from sqlalchemy.exc import SQLAlchemyError
 
+from app_data_service.ai.provider import MAX_OUTPUT_TOKENS, ProviderSettings
 from app_data_service.modules.board_game_agent import agent_cli, agent_runtime
 
 
@@ -129,3 +132,138 @@ def test_run_deadline_returns_previous_checkpoint(monkeypatch, capsys):
     start = {"configurable": {"thread_id": "fixture"}}
     assert asyncio.run(agent_cli.stream_turn(SlowAgent(), "Wait", start)) == (start, False)
     assert "run_timeout" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("options", "base_tokens", "expected_tokens"),
+    [
+        ({}, 4096, 4096),
+        ({"effort": "none"}, 4096, 4096),
+        ({"effort": "low"}, 4096, 4096),
+        ({"model": "test-model"}, None, MAX_OUTPUT_TOKENS),
+        ({"effort": "medium"}, 4096, 8192),
+        ({"effort": "medium"}, 12000, 12000),
+        ({"effort": "high"}, 4096, 16384),
+        ({"effort": "xhigh"}, 4096, 24576),
+        ({"effort": "max"}, 4096, 32768),
+    ],
+)
+def test_apply_model_options_scales_max_tokens_by_effort(
+    monkeypatch, options, base_tokens, expected_tokens
+):
+    assert MAX_OUTPUT_TOKENS == 4096
+    assert ProviderSettings("k", "https://provider.invalid/v1").max_output_tokens == 4096
+    monkeypatch.setenv("APP_DATA_BOARD_LOOMEX_API_KEY", "fixture")
+    monkeypatch.setenv("APP_DATA_BOARD_LOOMEX_BASE_URL", "https://provider.invalid/v1")
+
+    async def scenario():
+        async with httpx.AsyncClient() as client:
+            base = agent_runtime.loomex_model(client, model="test-model").model_copy(
+                update={"max_tokens": base_tokens}
+            )
+            updated = agent_runtime._apply_model_options(base, options)
+            assert updated.max_tokens == expected_tokens
+
+    asyncio.run(scenario())
+
+
+def test_invoke_model_handles_httpx_error_and_logs_bounded_metadata(caplog):
+    req = httpx.Request("POST", "https://provider.invalid/v1/responses")
+    resp = httpx.Response(
+        400,
+        request=req,
+        json={"error": {"message": "secret prompt body", "code": "context_length_exceeded"}},
+    )
+    bad_request = BadRequestError(
+        "secret prompt body",
+        response=resp,
+        body={"code": "context_length_exceeded", "type": "invalid_request_error"},
+    )
+    unsafe_code_err = BadRequestError(
+        "secret prompt body",
+        response=resp,
+        body={"code": "sk-secret-key-leak", "type": "contains spaces and secret"},
+    )
+
+    async def fail_with(exc):
+        async def call():
+            raise exc
+
+        return await agent_runtime._invoke_model_with_stop(call, "gpt-test")
+
+    metrics: dict = {}
+    token = agent_runtime.run_metrics.set(metrics)
+    try:
+        with caplog.at_level("WARNING", logger=agent_runtime.__name__):
+            with pytest.raises(RuntimeError, match="model_request_failed"):
+                asyncio.run(fail_with(httpx.ConnectError("secret transport detail", request=req)))
+            assert metrics["error_category"] == "model_error"
+
+            with pytest.raises(agent_runtime.UpstreamTimeoutError, match="upstream_read_timeout"):
+                asyncio.run(fail_with(httpx.ReadTimeout("secret timeout detail", request=req)))
+            assert metrics["error_category"] == "upstream_timeout"
+
+            with pytest.raises(RuntimeError, match="model_request_failed"):
+                asyncio.run(fail_with(bad_request))
+
+            with pytest.raises(RuntimeError, match="model_request_failed"):
+                asyncio.run(fail_with(unsafe_code_err))
+    finally:
+        agent_runtime.run_metrics.reset(token)
+
+    assert "model=gpt-test" in caplog.text
+    assert "model_error=ConnectError" in caplog.text
+    assert "status=400" in caplog.text
+    assert "code=context_length_exceeded" in caplog.text
+    assert "type=invalid_request_error" in caplog.text
+    assert "secret prompt body" not in caplog.text
+    assert "secret transport detail" not in caplog.text
+    assert "secret timeout detail" not in caplog.text
+    assert "sk-secret-key-leak" not in caplog.text
+    assert "contains spaces" not in caplog.text
+
+
+def test_agent_cli_logs_bounded_metadata_without_leaking_error_text(caplog):
+    req = httpx.Request("POST", "https://provider.invalid/v1/responses")
+
+    class FailingAgent:
+        async def astream(self, *args, **kwargs):
+            raise APIConnectionError(message="secret cli diagnostics", request=req)
+            yield None
+
+    start = {"configurable": {"thread_id": "cli-t"}}
+    with caplog.at_level("WARNING", logger=agent_cli.__name__):
+        checkpoint, ok = asyncio.run(
+            agent_cli.stream_turn(FailingAgent(), "hi", start, model_label="gpt-cli")
+        )
+    assert (checkpoint, ok) == (start, False)
+    assert "model=gpt-cli" in caplog.text
+    assert "model_error=APIConnectionError" in caplog.text
+    assert "secret cli diagnostics" not in caplog.text
+
+
+def test_build_system_message_inline_citations_toggle():
+    confirmed = {
+        "publicationRevision": 5,
+        "answerStatus": "answered",
+        "usedEvidenceIds": ["Eabc01", "Eabc02"],
+    }
+    plain = agent_runtime._build_system_message(None, {"edition_id": "cabo"}, confirmed=confirmed)
+    assert "do not print internal evidence IDs or citation markers" in plain.content
+    assert "do not append a trailing source line" in plain.content
+
+    inline = agent_runtime._build_system_message(
+        None, {"edition_id": "cabo"}, confirmed=confirmed, inline_citations=True
+    )
+    assert "[[E...]]" in inline.content
+    assert "[[E01]][[E02]]" in inline.content
+    assert "usedEvidenceIds" in inline.content
+    assert "do not append a trailing source line" in inline.content
+
+    empty = agent_runtime._build_system_message(
+        None,
+        {"edition_id": "cabo"},
+        confirmed={**confirmed, "answerStatus": "insufficient", "usedEvidenceIds": []},
+        inline_citations=True,
+    )
+    assert "do not print internal evidence IDs or citation markers" in empty.content

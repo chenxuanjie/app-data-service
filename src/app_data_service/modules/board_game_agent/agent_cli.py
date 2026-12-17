@@ -15,7 +15,12 @@ from langsmith import tracing_context
 from openai import OpenAIError
 from sqlalchemy.engine import make_url
 
-from app_data_service.ai.provider import ProviderSettings, resolve_default_model
+from app_data_service.ai.provider import (
+    ProviderSettings,
+    is_valid_model_id,
+    resolve_default_model,
+    safe_error_details,
+)
 from app_data_service.cli import local_config
 from app_data_service.config import make_engine
 
@@ -24,7 +29,7 @@ from .agent_runtime import RUN_STEP_LIMIT, RUN_TIMEOUT_SECONDS, build_agent, loo
 logger = logging.getLogger(__name__)
 
 
-async def stream_turn(agent, prompt, checkpoint):
+async def stream_turn(agent, prompt, checkpoint, *, model_label: str | None = None):
     run_id = uuid4()
     started = monotonic()
     config = {**checkpoint, "run_id": run_id, "recursion_limit": RUN_STEP_LIMIT}
@@ -39,8 +44,17 @@ async def stream_turn(agent, prompt, checkpoint):
         code = "run_timeout"
     except GraphRecursionError:
         code = "step_limit"
-    except (OpenAIError, ValueError):
+    except (OpenAIError, ValueError) as error:
         code = "model_request_failed"
+        status, err_code, err_type = safe_error_details(error)
+        logger.warning(
+            "board_agent op=stream_turn model=%s model_error=%s status=%s code=%s type=%s",
+            model_label if is_valid_model_id(model_label) else None,
+            type(error).__name__,
+            status,
+            err_code,
+            err_type,
+        )
     except asyncio.CancelledError:
         code = "run_cancelled"
         raise
@@ -91,7 +105,9 @@ async def run_console(engine, prompts, *, interactive):
                 if not interactive:
                     return 2
                 continue
-            checkpoint, succeeded = await stream_turn(agent, prompt, checkpoint)
+            checkpoint, succeeded = await stream_turn(
+                agent, prompt, checkpoint, model_label=model_id
+            )
             if not succeeded:
                 if not interactive:
                     return 1

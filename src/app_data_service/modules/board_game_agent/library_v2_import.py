@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
@@ -24,6 +25,9 @@ BUNDLE_FORMAT = "board_library_v2_precompiled"
 BUNDLE_SCHEMA_VERSION = 1
 MAX_BUNDLE_BYTES = 16 * 1024 * 1024
 SHA256_HEX = 64
+_RECT_KEYS = frozenset(("page", "x0", "y0", "x1", "y1"))
+_MAX_EVIDENCE_RECTS = 12
+_MAX_ANCHOR_TEXT_LENGTH = 160
 
 
 def _compile(plan, game_id, compiler):
@@ -67,6 +71,49 @@ def _web_url(value):
     return None
 
 
+def _validate_rects(raw, page_start, page_end):
+    if (
+        type(page_start) is not int
+        or type(page_end) is not int
+        or page_start < 1
+        or page_end < page_start
+    ):
+        raise ValueError("library_v2_invalid_evidence_rects")
+    if not isinstance(raw, list) or not 1 <= len(raw) <= _MAX_EVIDENCE_RECTS:
+        raise ValueError("library_v2_invalid_evidence_rects")
+    normalized = []
+    for item in raw:
+        if not isinstance(item, dict) or item.keys() != _RECT_KEYS:
+            raise ValueError("library_v2_invalid_evidence_rects")
+        page = item["page"]
+        if type(page) is not int or not page_start <= page <= page_end:
+            raise ValueError("library_v2_invalid_evidence_rects")
+        coords = {}
+        for axis in ("x0", "y0", "x1", "y1"):
+            value = item[axis]
+            if type(value) not in (int, float):
+                raise ValueError("library_v2_invalid_evidence_rects")
+            number = float(value)
+            if not math.isfinite(number):
+                raise ValueError("library_v2_invalid_evidence_rects")
+            coords[axis] = number
+        if not (
+            0.0 <= coords["x0"] < coords["x1"] <= 1.0 and 0.0 <= coords["y0"] < coords["y1"] <= 1.0
+        ):
+            raise ValueError("library_v2_invalid_evidence_rects")
+        normalized.append({"page": page, **coords})
+    return normalized
+
+
+def _validate_anchor_text(raw):
+    if not isinstance(raw, str):
+        raise ValueError("library_v2_invalid_evidence_anchor_text")
+    stripped = raw.strip()
+    if not 1 <= len(stripped) <= _MAX_ANCHOR_TEXT_LENGTH:
+        raise ValueError("library_v2_invalid_evidence_anchor_text")
+    return stripped
+
+
 def _reference(ref, sources, key, *, allow_summary=False):
     source = sources[ref["source_id"]]
     enabled = source["status"] == "available"
@@ -75,6 +122,9 @@ def _reference(ref, sources, key, *, allow_summary=False):
     public_file = public_ai and source["publish_file"]
     if not public_ai and not (web and allow_summary and enabled):
         return None
+    has_locator = "rects" in ref or "anchor_text" in ref
+    if has_locator and (ref["kind"] != "pdf" or not public_file):
+        raise ValueError("library_v2_invalid_evidence_locator")
     result = {
         field: ref[field]
         for field in (
@@ -102,6 +152,13 @@ def _reference(ref, sources, key, *, allow_summary=False):
     if public_file:
         result["resource_id"] = f"{key}:source:{source['id']}"
         result["file_sha256"] = source["sha256"]
+        if ref["kind"] == "pdf":
+            if "rects" in ref:
+                result["rects"] = _validate_rects(
+                    ref["rects"], ref.get("page_start"), ref.get("page_end")
+                )
+            if "anchor_text" in ref:
+                result["anchor_text"] = _validate_anchor_text(ref["anchor_text"])
     # The v3.9 input has a file permission and an AI permission. Neither
     # explicitly licenses redistribution of verbatim webpage excerpts.
     return result
