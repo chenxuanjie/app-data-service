@@ -78,6 +78,11 @@ class Preference(Record):
         "smart_supplement",
     ] = "smart_supplement"
     use_game_knowledge: bool = False
+    account_ai_model: str = Field(default="", pattern=r"^$|^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+    account_ai_reasoning_effort: Literal[
+        "automatic", "none", "low", "medium", "high", "xhigh", "max"
+    ] = "low"
+    account_ai_response_speed: Literal["automatic", "standard", "fast"] = "standard"
 
 
 class Conversation(Record):
@@ -118,7 +123,9 @@ class Mutation(Record):
     ]
     record_id: str = Field(min_length=1, max_length=200)
     record: dict | None
-    changed_fields: list[str] | None = Field(default=None, min_length=1, max_length=6)
+    changed_fields: list[str] | None = Field(
+        default=None, min_length=1, max_length=len(Preference.model_fields) - 1
+    )
 
 
 class Upload(BaseModel):

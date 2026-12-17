@@ -15,6 +15,7 @@ from langsmith import tracing_context
 from openai import OpenAIError
 from sqlalchemy.engine import make_url
 
+from app_data_service.ai.provider import ProviderSettings, resolve_default_model
 from app_data_service.cli import local_config
 from app_data_service.config import make_engine
 
@@ -82,7 +83,8 @@ async def run_console(engine, prompts, *, interactive):
         timeout=httpx.Timeout(connect=8, read=45, write=15, pool=5),
     ) as client:
         saver = InMemorySaver()
-        agent = build_agent(engine, loomex_model(client), checkpointer=saver)
+        model_id = await resolve_default_model(ProviderSettings.from_env(), client=client)
+        agent = build_agent(engine, loomex_model(client, model=model_id), checkpointer=saver)
         for prompt in prompts:
             if not 1 <= len(prompt.strip()) <= 4000:
                 print("Enter a prompt of 1 to 4000 characters.", flush=True)

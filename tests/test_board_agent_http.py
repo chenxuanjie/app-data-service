@@ -32,8 +32,8 @@ def account_fixture(db):
     yield from authenticated_fixture.__wrapped__(db)
 
 
-def body(run, *, thread="thread", navigation=False):
-    return {
+def body(run, *, thread="thread", navigation=False, model="test-model"):
+    payload = {
         "threadId": thread,
         "runId": run,
         "messages": [{"id": run, "role": "user", "content": "fixture"}],
@@ -41,6 +41,9 @@ def body(run, *, thread="thread", navigation=False):
         if navigation
         else [],
     }
+    if model is not None:
+        payload["options"] = {"model": model}
+    return payload
 
 
 def resume(run, interrupt_id, *, thread="thread"):
@@ -67,11 +70,17 @@ def events(response):
 @asynccontextmanager
 async def endpoint(monkeypatch, provider):
     monkeypatch.setenv("APP_DATA_BOARD_LOOMEX_API_KEY", "fixture")
+    monkeypatch.setenv("APP_DATA_BOARD_LOOMEX_BASE_URL", "https://provider.invalid/v1")
     model = agent_runtime.loomex_model
     app = FastAPI()
     app.dependency_overrides[request_application] = lambda: "board_game_agent"
     async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as upstream:
+
+        async def fallback_default(*_args, **_kwargs):
+            return "test-model"
+
         monkeypatch.setattr(agent_http, "loomex_model", lambda _: model(upstream))
+        monkeypatch.setattr(agent_http, "resolve_default_model", fallback_default)
         service = agent_http.AgentService(None)
         router = application_router("board_game_agent", lifespan=service.lifespan)
         service.install(router, PATH)
@@ -360,6 +369,7 @@ def test_agui_disconnect_and_cancel_release_active_run(monkeypatch):
 def test_agui_real_application_bearer_and_browser_csrf(db, accounts, monkeypatch):
     _, _, authority, manager = accounts
     monkeypatch.setenv("APP_DATA_BOARD_LOOMEX_API_KEY", "fixture")
+    monkeypatch.setenv("APP_DATA_BOARD_LOOMEX_BASE_URL", "https://provider.invalid/v1")
     model = agent_runtime.loomex_model
     upstream = httpx.AsyncClient(transport=httpx.MockTransport(lambda _: model_stream(["Ready."])))
     monkeypatch.setattr(agent_http, "loomex_model", lambda _: model(upstream))
@@ -711,5 +721,50 @@ def test_restricted_archive_refusal_finalizes_as_insufficient(monkeypatch):
         system_text = next(item["content"] for item in sent[0]["input"] if item["role"] == "system")
         assert "private archive snapshots" in system_text
         assert "answer_status='conflict'" in system_text
+
+    asyncio.run(scenario())
+
+
+def test_agent_resolves_default_model_dynamically_and_rejects_empty_catalog(monkeypatch):
+    from types import SimpleNamespace
+
+    from app_data_service.ai import provider as ai_provider
+
+    catalog = ["custom-first-model", "custom-second-model"]
+    seen_models = []
+
+    def handle(request):
+        if request.method == "GET" and request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": item} for item in catalog]})
+        payload = json.loads(request.content)
+        seen_models.append(payload["model"])
+        return model_stream(["Dynamic reply."])
+
+    real_resolve = ai_provider.resolve_default_model
+
+    async def scenario():
+        async with endpoint(monkeypatch, handle) as (client, _):
+            monkeypatch.setattr(agent_http, "resolve_default_model", real_resolve)
+            monkeypatch.setattr(
+                ai_provider,
+                "httpx",
+                SimpleNamespace(
+                    AsyncClient=lambda **kw: httpx.AsyncClient(
+                        transport=httpx.MockTransport(handle), **kw
+                    ),
+                    HTTPError=httpx.HTTPError,
+                ),
+            )
+            response = await client.post(PATH, json=body("dyn-1", model=None))
+            assert response.status_code == 200, response.text
+            stream = events(response)
+            assert stream[-1]["type"] == "RUN_FINISHED", stream
+            assert seen_models == ["custom-first-model"]
+            catalog.clear()
+            empty = await client.post(PATH, json=body("dyn-2", thread="empty", model=None))
+            assert empty.status_code == 503
+            assert empty.json()["detail"] == "agent_model_not_configured"
+            invalid = await client.post(PATH, json=body("dyn-3", thread="bad", model="bad model"))
+            assert invalid.status_code == 422
 
     asyncio.run(scenario())

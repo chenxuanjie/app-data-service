@@ -42,7 +42,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.responses import StreamingResponse
 
 from app_data_service.ai.lifecycle import RecoveringService
-from app_data_service.ai.provider import provider_key
+from app_data_service.ai.provider import ProviderSettings, provider_configured
 from app_data_service.ai.transport import AgentActor, AgentStream
 from app_data_service.ai.transport import agent_identity as _agent_identity  # noqa: F401
 from app_data_service.dependencies import Actor
@@ -61,7 +61,7 @@ from .agent_runtime import (
     run_stop,
 )
 from .citation_text import CitationTextSanitizerBuffer, sanitize_citation_text
-from .loomex import AGENT_MODELS
+from .loomex import is_valid_model_id, resolve_default_model
 from .rule_agent import FINALIZE, run_rules
 from .rule_search import AnswerMode
 
@@ -285,8 +285,7 @@ def _validate(body):
             not body.options.edition_id
             and (body.options.ruleset_id or body.options.enabled_expansion_ids)
         )
-        or (body.options.model is not None and body.options.model not in AGENT_MODELS)
-        or (body.options.model in {"gpt-6-astra", "gpt-6.1-sol"} and body.options.effort == "none")
+        or (body.options.model is not None and not is_valid_model_id(body.options.model))
     ):
         raise HTTPException(422, "unsupported_agent_options")
     if body.state or body.context or body.forwarded_props or body.parent_run_id:
@@ -402,7 +401,7 @@ class AgentService:
             self._initialize,
             self._cleanup_idle,
             self._reset,
-            lambda: bool(provider_key()),
+            provider_configured,
         )
 
     def _reset(self):
@@ -1088,6 +1087,11 @@ class AgentService:
                                             "usedEvidenceIds", []
                                         ),
                                         "citations": thread.evidence,
+                                        **(
+                                            {"passages": confirmed["passages"]}
+                                            if (confirmed or {}).get("passages")
+                                            else {}
+                                        ),
                                         "evidenceError": thread.evidence_error,
                                     }
                                 thread.touched = time()
@@ -1252,7 +1256,9 @@ class AgentService:
                                 "publicationRevision",
                                 "usedEvidenceIds",
                                 "citations",
+                                "passages",
                             )
+                            if key in result
                         },
                     }
                     yield encoder.encode(
@@ -1332,6 +1338,15 @@ class AgentService:
                 raise HTTPException(503, "agent_unavailable")
             _validate(body)
             corr_id = _correlation_id(request, body.run_id)
+            if not body.resume and not (body.options and body.options.model):
+                provider = ProviderSettings.from_env()
+                resolved_model = await resolve_default_model(
+                    provider, missing_code="agent_model_not_configured"
+                )
+                updated_options = (body.options or RunOptions()).model_copy(
+                    update={"model": resolved_model}
+                )
+                body = body.model_copy(update={"options": updated_options})
             async with self.lock:
                 if self.graph is None:
                     raise HTTPException(503, "agent_unavailable")

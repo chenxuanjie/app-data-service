@@ -245,6 +245,50 @@ def test_field_preferences_merge_without_resetting_another_devices_field(authent
             .one()
         )
         assert row["nickname"] == "Alice" and row["voice_reply_enabled"]
+        assert row["account_ai_model"] == ""
+        assert row["account_ai_reasoning_effort"] == "low"
+        assert row["account_ai_response_speed"] == "standard"
+    assert (
+        upload(
+            client,
+            account,
+            "preferences",
+            {
+                "id": "profile",
+                "account_ai_model": "gpt-6.2-custom",
+                "account_ai_reasoning_effort": "high",
+                "account_ai_response_speed": "fast",
+            },
+            changed_fields=[
+                "account_ai_model",
+                "account_ai_reasoning_effort",
+                "account_ai_response_speed",
+            ],
+        ).status_code
+        == 200
+    )
+    assert (
+        upload(
+            client,
+            account,
+            "preferences",
+            {"id": "profile", "account_ai_model": "bad model with space"},
+            changed_fields=["account_ai_model"],
+        ).status_code
+        == 422
+    )
+    with user_transaction(db.runtime, account["user_id"], app_id="board_game_agent") as c:
+        row = (
+            c.execute(
+                sa.select(preferences).where(preferences.c.dataset_id == account["dataset_id"])
+            )
+            .mappings()
+            .one()
+        )
+        assert row["nickname"] == "Alice" and row["voice_reply_enabled"]
+        assert row["account_ai_model"] == "gpt-6.2-custom"
+        assert row["account_ai_reasoning_effort"] == "high"
+        assert row["account_ai_response_speed"] == "fast"
     with user_transaction(db.runtime, account["user_id"], app_id="zheri") as c:
         assert c.scalar(sa.text("SELECT board_game_agent.public_counts()")) is None
     credential = client.post(BASE + "/sync/credentials", headers=auth(account)).json()

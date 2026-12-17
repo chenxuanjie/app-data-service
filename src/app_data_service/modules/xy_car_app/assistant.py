@@ -1,6 +1,5 @@
 """Ordinary conversation profile for the XY-CAR assistant."""
 
-from app_data_service.ai.provider import DEFAULT_MODEL  # noqa: F401
 from app_data_service.ai.runtime import AssistantProfile, AssistantService, GenerationOptions
 
 PATH = "/v1/apps/xy_car_app/ai/agent"

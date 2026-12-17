@@ -72,6 +72,7 @@ def test_web_search_requires_completion_and_actual_citations(stage):
                 ProviderSettings("fixture", "https://provider.invalid/v1"),
                 "Example",
                 "How do I set up?",
+                model="test-model",
             )
 
     result = asyncio.run(scenario())
@@ -90,7 +91,7 @@ def test_smart_missing_library_web_scope(monkeypatch, preset, allowed):
     def missing(*args):
         raise rule_agent.rules.RuleSearchError("rules_unavailable", 404)
 
-    async def confirmed(*args):
+    async def confirmed(*args, **kwargs):
         return "supported", [("https://example.org/rules", "Rules")]
 
     monkeypatch.setattr(rule_agent.rules, "pin_revision", lambda _: 1)
@@ -358,6 +359,7 @@ def test_web_search_compat_fallback_text_urls_and_toggle(monkeypatch):
                 ProviderSettings("fixture", "https://provider.invalid/v1"),
                 "cabo",
                 "kamikaze",
+                model="test-model",
             )
         assert calls == ["web_search", "web_search_preview"]
         assert found is not None
@@ -379,6 +381,7 @@ def test_web_search_compat_fallback_text_urls_and_toggle(monkeypatch):
                 ProviderSettings("fixture", "https://provider.invalid/v1"),
                 "cabo",
                 "kamikaze",
+                model="test-model",
             )
         assert server_errors == ["web_search"]
         assert failed is None
@@ -401,6 +404,7 @@ def test_web_search_compat_fallback_text_urls_and_toggle(monkeypatch):
                 ProviderSettings("fixture", "https://provider.invalid/v1"),
                 "cabo",
                 "kamikaze",
+                model="test-model",
             )
         assert rejected is None
 
@@ -416,6 +420,7 @@ def test_web_search_compat_fallback_text_urls_and_toggle(monkeypatch):
                 ),
                 "cabo",
                 "kamikaze",
+                model="test-model",
             )
         assert disabled is None and not called
 
@@ -438,3 +443,59 @@ def test_web_search_compat_fallback_text_urls_and_toggle(monkeypatch):
             rule_agent.run_rules.reset(token)
 
     asyncio.run(scenario())
+
+
+def test_finalize_builds_verified_passages_without_mutating_citations():
+    from app_data_service.modules.board_game_agent.agent_runtime import _build_system_message
+
+    scoring = (
+        "通常将自己面前的剩余牌点数相加。"
+        "喊 CABO 者如果自己的和最低或并列最低，该轮记零，否则按照牌面总点数加十分。"
+        "每轮得分会加入各自累计总分。"
+        "特殊组合另见 Kamikaze 条款。"
+    )
+    candidate = {
+        "sourceAuthority": "official",
+        "group": "g",
+        "publicationRevision": 2,
+        "page": 1,
+        "title": "本轮分数",
+    }
+    turn = {
+        "options": {"answer_mode": "official_only"},
+        "required": True,
+        "scope": {"publication_revision": 2},
+        "groups": [{"id": "g"}],
+        "candidates": {"E1": dict(candidate), "E2": dict(candidate)},
+        "candidate_texts": {"E1": scoring, "E2": scoring},
+    }
+    target_quote = "喊 CABO 者如果自己的和最低或并列最低，该轮记零，否则按照牌面总点数加十分。"
+    final = rule_agent.finalize(
+        turn,
+        "answered",
+        ["E1", "E2"],
+        matched_quotes=[
+            rule_agent.MatchedQuote(
+                evidence_id="E1",
+                quote=f"「{target_quote}」",
+            ),
+            # Hallucinated quote must not be highlighted.
+            rule_agent.MatchedQuote(evidence_id="E2", quote="不存在的虚构规则句子"),
+        ],
+    )
+    assert final["code"] == "rule_evidence_finalized"
+    # Candidate citations stay identical for old clients' mapEquals checks.
+    assert final["data"]["citations"][0] == {"evidenceId": "E1", **candidate}
+    passages = final["data"]["passages"]
+    p1 = passages["E1"]
+    assert p1["match"] == target_quote
+    assert p1["before"] == "通常将自己面前的剩余牌点数相加。"
+    assert p1["after"] == "每轮得分会加入各自累计总分。…"
+    assert p1["full"] == scoring
+    p2 = passages["E2"]
+    assert "match" not in p2
+    assert p2["before"] == scoring
+
+    # Final-answer system prompt forbids trailing source/page footers.
+    sys_msg = _build_system_message(None, {"edition_id": "cabo"}, confirmed=final["data"])
+    assert "do not append a trailing source line" in sys_msg.content

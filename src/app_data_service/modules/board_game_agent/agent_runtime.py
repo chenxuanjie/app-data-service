@@ -35,7 +35,7 @@ from sqlalchemy import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from typing_extensions import TypedDict
 
-from app_data_service.ai.provider import DEFAULT_MODEL, ProviderSettings, web_search_enabled
+from app_data_service.ai.provider import ProviderSettings, web_search_enabled
 
 from .favorite_rankings import RankingLocale, RankingsUnavailable, read_favorite_rankings
 from .rule_agent import FINALIZE, RULE_TOOLS, consume_repair, create_rule_tools, run_rules
@@ -332,17 +332,23 @@ async def _confirm_rule_turn(request, handler):
 
 
 def _apply_model_options(model, options):
-    if not any(options.get(key) for key in ("model", "effort", "tier")):
-        return model
-    return model.model_copy(
-        update={
-            "model_name": options.get("model", getattr(model, "model_name", DEFAULT_MODEL)),
-            "reasoning": {"effort": options["effort"]}
-            if "effort" in options
-            else getattr(model, "reasoning", None),
-            "service_tier": options.get("tier", getattr(model, "service_tier", None)),
-        }
-    )
+    current = getattr(model, "model_name", None)
+    if any(options.get(key) for key in ("model", "effort", "tier")):
+        target_model = options.get("model", current)
+        if target_model == "":
+            raise ValueError("model_not_configured")
+        return model.model_copy(
+            update={
+                "model_name": target_model,
+                "reasoning": {"effort": options["effort"]}
+                if "effort" in options
+                else getattr(model, "reasoning", None),
+                "service_tier": options.get("tier", getattr(model, "service_tier", None)),
+            }
+        )
+    if current == "":
+        raise ValueError("model_not_configured")
+    return model
 
 
 def _trim_turn_messages(raw_messages):
@@ -416,7 +422,9 @@ def _build_system_message(base_system, options, *, confirmed=None):
                 "printings require clarification. "
                 "Apply only supported overrides. If competing effects might apply, inspect their "
                 "conditions and report conflicts with both sources or ask for missing facts. "
-                "Call finalize_rule_evidence with the actual evidence IDs before writing a ruling. "
+                "Call finalize_rule_evidence with the actual evidence IDs before writing a ruling; "
+                "when helpful, also pass matched_quotes copying the exact short sentence or clause "
+                "adopted from each evidence passage's content. "
                 "When same-printing sources contradict and no printing-specific official ruling "
                 "resolves the contradiction, ensure you have retrieved the opposing passage or "
                 "conflict note (checking get_rule_toc if needed) so you have at least two "
@@ -444,7 +452,13 @@ def _build_system_message(base_system, options, *, confirmed=None):
                 f"Answer status: {confirmed.get('answerStatus')!r}. "
                 f"Confirmed evidence IDs: {list(confirmed.get('usedEvidenceIds', ()))!r}. "
                 "Write the final answer directly using only the confirmed evidence and status; "
-                "do not call any tools and do not print internal evidence IDs or citation markers."
+                "do not call any tools and do not print internal evidence IDs or citation markers. "
+                "The UI already displays structured citation cards with titles, printings, and "
+                "page numbers below your reply, so do not append a trailing source line, "
+                "reference list, or page footer (such as '依据：...' or '参考来源：...'), and do "
+                "not print raw .md/.pdf filenames. Mention authority or printing names inline "
+                "only when distinguishing official rules from designer/community rulings, "
+                "comparing printings, or explaining a conflict."
             )
         )
     return system
@@ -591,14 +605,13 @@ async def _client_tool_capability(request, handler):
     )
 
 
-def loomex_model(client: httpx.AsyncClient) -> ChatOpenAI:
+def loomex_model(client: httpx.AsyncClient, *, model: str = "") -> ChatOpenAI:
     provider = ProviderSettings.from_env()
-    key = provider.key
-    if not key:
+    if not provider.configured:
         raise ValueError("loomex_not_configured")
     return ChatOpenAI(
-        model=DEFAULT_MODEL,
-        api_key=key,
+        model=model,
+        api_key=provider.key,
         base_url=provider.base_url,
         http_async_client=client,
         http_socket_options=(),

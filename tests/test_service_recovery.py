@@ -42,6 +42,7 @@ def test_database_wait_retries_connection_failure_but_rejects_bad_credentials(mo
 def test_assistant_recovers_initial_dependency_failure_without_api_restart(monkeypatch, kind):
     monkeypatch.setattr(lifecycle, "RETRY_SECONDS", 0.01)
     monkeypatch.setenv("APP_DATA_AI_API_KEY", "test-key")
+    monkeypatch.setenv("APP_DATA_AI_BASE_URL", "http://127.0.0.1:3001/v1")
     monkeypatch.setenv("APP_DATA_AI_CHECKPOINT_DSN", "test-placeholder")
     available = False
 
@@ -124,6 +125,7 @@ def test_cleanup_exception_is_reported_and_retried(monkeypatch):
 def test_corrupt_checkpoint_contains_failure_and_recovers_after_repair(monkeypatch):
     monkeypatch.setattr(lifecycle, "RETRY_SECONDS", 0.01)
     monkeypatch.setenv("APP_DATA_AI_API_KEY", "test-key")
+    monkeypatch.setenv("APP_DATA_AI_BASE_URL", "http://127.0.0.1:3001/v1")
     monkeypatch.setenv("APP_DATA_AI_CHECKPOINT_DSN", "test-placeholder")
     repaired = False
 

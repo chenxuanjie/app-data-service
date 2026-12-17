@@ -12,9 +12,9 @@ from urllib.parse import urlsplit
 import httpx
 from langchain.tools import ToolRuntime
 from langchain_core.tools import tool
-from pydantic import Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
-from app_data_service.ai.provider import DEFAULT_MODEL, ProviderSettings
+from app_data_service.ai.provider import ProviderSettings
 
 from . import rule_search as rules
 
@@ -30,6 +30,116 @@ RULE_TOOLS = EVIDENCE_TOOLS | {FINALIZE, "get_rule_toc"}
 FINAL_STATES = Literal["answered", "insufficient", "clarify", "conflict"]
 IDs = Annotated[list[str], Field(max_length=16)]
 Sections = Annotated[list[str], Field(min_length=1, max_length=24)]
+_SENTENCE_END = frozenset("。！？!?\n")
+_OUTER_QUOTES = (("「", "」"), ("『", "』"), ("“", "”"), ('"', '"'), ("'", "'"))
+_PASSAGE_CONTEXT_MAX = 240
+_PASSAGE_MATCH_MAX = 400
+_PASSAGE_FALLBACK_MAX = 220
+_PASSAGE_FULL_MAX = 1200
+
+
+class MatchedQuote(BaseModel):
+    evidence_id: Annotated[str, Field(min_length=1, max_length=64)]
+    quote: Annotated[str, Field(min_length=1, max_length=_PASSAGE_MATCH_MAX)]
+
+
+def _normalize_quote_hint(raw: str | None) -> str:
+    if not isinstance(raw, str):
+        return ""
+    value = raw.strip()
+    while len(value) >= 2:
+        stripped = False
+        for left, right in _OUTER_QUOTES:
+            if value.startswith(left) and value.endswith(right):
+                value = value[1:-1].strip()
+                stripped = True
+                break
+        if not stripped:
+            break
+    return value
+
+
+def _truncate_full(text: str) -> str:
+    if len(text) <= _PASSAGE_FULL_MAX:
+        return text
+    return text[:_PASSAGE_FULL_MAX].rstrip() + "…"
+
+
+def _sentence_start_before(text: str, pos: int) -> int:
+    i = pos - 1
+    while i >= 0 and text[i] in " \t":
+        i -= 1
+    if i >= 0 and text[i] in _SENTENCE_END:
+        i -= 1
+    while i >= 0 and text[i] in " \t":
+        i -= 1
+    while i >= 0 and text[i] not in _SENTENCE_END:
+        i -= 1
+    return i + 1
+
+
+def _sentence_end_after(text: str, pos: int) -> int:
+    n = len(text)
+    j = pos
+    while j < n and text[j] in " \t":
+        j += 1
+    while j < n and text[j] not in _SENTENCE_END:
+        j += 1
+    if j < n:
+        j += 1
+    return j
+
+
+def _build_passage(content: str, quote: str | None) -> dict[str, str] | None:
+    text = content.strip()
+    if not text:
+        return None
+    hint = _normalize_quote_hint(quote)
+    if len(hint) >= 4:
+        idx = text.find(hint)
+        if idx >= 0:
+            end = idx + len(hint)
+            before_start = _sentence_start_before(text, idx) if idx > 0 else 0
+            if before_start > 0 and idx - before_start < 12:
+                before_start = _sentence_start_before(text, before_start)
+            after_end = _sentence_end_after(text, end) if end < len(text) else len(text)
+            if after_end < len(text) and after_end - end < 12:
+                after_end = _sentence_end_after(text, after_end)
+            before = text[before_start:idx]
+            after = text[end:after_end]
+            trimmed_before = before_start > 0
+            trimmed_after = after_end < len(text)
+            if len(before) > _PASSAGE_CONTEXT_MAX:
+                before = before[-_PASSAGE_CONTEXT_MAX:]
+                trimmed_before = True
+            if len(after) > _PASSAGE_CONTEXT_MAX:
+                after = after[:_PASSAGE_CONTEXT_MAX]
+                trimmed_after = True
+            if trimmed_before and before:
+                before = "…" + before.lstrip()
+            if trimmed_after and after:
+                after = after.rstrip() + "…"
+            passage: dict[str, str] = {"match": hint[:_PASSAGE_MATCH_MAX]}
+            if before:
+                passage["before"] = before
+            if after:
+                passage["after"] = after
+            if trimmed_before or trimmed_after:
+                passage["full"] = _truncate_full(text)
+            return passage
+    # Fallback without highlight when no verified substring quote is available.
+    if len(text) <= _PASSAGE_FALLBACK_MAX:
+        return {"before": text}
+    cut = _sentence_end_after(text, 0)
+    second = _sentence_end_after(text, cut) if cut < len(text) else cut
+    preview_end = second if second <= _PASSAGE_FALLBACK_MAX else cut
+    if preview_end <= 0 or preview_end > _PASSAGE_FALLBACK_MAX:
+        preview_end = _PASSAGE_FALLBACK_MAX
+    preview = text[:preview_end].rstrip()
+    if preview_end < len(text):
+        preview += "…"
+        return {"before": preview, "full": _truncate_full(text)}
+    return {"before": preview}
 
 
 def failed(code, **details):
@@ -74,6 +184,7 @@ def _same_conflict_scope(side_id_lists, candidates, expected_group=None):
 def _register(turn, data):
     saved = turn.setdefault("candidates", {})
     candidate_chunks = turn.setdefault("candidate_chunks", {})
+    candidate_texts = turn.setdefault("candidate_texts", {})
     chunk_evidence = turn.setdefault("chunk_evidence", {})
     superseded_chunks = turn.setdefault("superseded_chunks", {})
     id_map = {}
@@ -107,6 +218,15 @@ def _register(turn, data):
                     for target_id in row["overridesChunkIds"]:
                         if target_id not in sup:
                             sup.append(target_id)
+            raw_text = (
+                (row.get("detail") or row.get("summary") or "")
+                if field == "related_notes"
+                else (row.get("content") or "")
+            )
+            cleaned_text = raw_text.strip() if isinstance(raw_text, str) else ""
+            if cleaned_text:
+                for eid in row["evidenceIds"]:
+                    candidate_texts.setdefault(eid, cleaned_text[: _PASSAGE_FULL_MAX * 2])
 
     conflicts = turn.setdefault("conflicts", [])
 
@@ -248,7 +368,25 @@ def _active_conflicts(turn, candidates, revision, groups, mode):
     return active
 
 
-def finalize(turn, status, evidence_ids):
+def _coerce_matched_quotes(matched_quotes) -> dict[str, str]:
+    quote_map: dict[str, str] = {}
+    if isinstance(matched_quotes, dict):
+        for key, value in matched_quotes.items():
+            if isinstance(key, str) and isinstance(value, str) and key and value.strip():
+                quote_map.setdefault(key, value)
+    elif isinstance(matched_quotes, (list, tuple)):
+        for entry in matched_quotes:
+            if isinstance(entry, MatchedQuote):
+                quote_map.setdefault(entry.evidence_id, entry.quote)
+            elif isinstance(entry, dict):
+                key = entry.get("evidence_id") or entry.get("evidenceId")
+                value = entry.get("quote")
+                if isinstance(key, str) and isinstance(value, str) and key and value.strip():
+                    quote_map.setdefault(key, value)
+    return quote_map
+
+
+def finalize(turn, status, evidence_ids, matched_quotes=None):
     if not turn or not turn.get("required") or turn.get("error"):
         return failed("rule_confirmation_unavailable")
     ids = list(dict.fromkeys(evidence_ids))
@@ -284,12 +422,23 @@ def finalize(turn, status, evidence_ids):
     if invalid:
         consume_repair(turn)
         return failed(turn.get("error", "invalid_rule_evidence"))
+    candidate_texts = turn.get("candidate_texts") or {}
+    quote_map = _coerce_matched_quotes(matched_quotes)
+    passages = {}
+    for key in ids:
+        text = candidate_texts.get(key)
+        if isinstance(text, str) and text.strip():
+            passage = _build_passage(text, quote_map.get(key))
+            if passage:
+                passages[key] = passage
     finalized = {
         "answerStatus": status,
         "publicationRevision": revision,
         "usedEvidenceIds": ids,
         "citations": [{"evidenceId": key, **candidates[key]} for key in ids],
     }
+    if passages:
+        finalized["passages"] = passages
     turn["final"] = finalized
     return result("rule_evidence_finalized", finalized)
 
@@ -346,7 +495,7 @@ def _collect_item_citations(item, annotations, fallback_text):
     return checked
 
 
-async def _stream_web_search(client, provider, prompt, tool_type):
+async def _stream_web_search(client, provider, prompt, tool_type, model):
     checked = completed = False
     annotations = {}
     summary = []
@@ -358,7 +507,7 @@ async def _stream_web_search(client, provider, prompt, tool_type):
             provider.base_url + "/responses",
             headers={"Authorization": "Bearer " + provider.key, "Accept": "text/event-stream"},
             json={
-                "model": DEFAULT_MODEL,
+                "model": model,
                 "input": [{"role": "user", "content": prompt}],
                 "tools": [{"type": tool_type}],
                 "reasoning": {"effort": "low"},
@@ -425,8 +574,8 @@ async def _stream_web_search(client, provider, prompt, tool_type):
     return (text[:5000], valid), "ok", source
 
 
-async def fetch_web_evidence(client, provider, game, query):
-    if not provider.web_search_enabled or not provider.key or client is None:
+async def fetch_web_evidence(client, provider, game, query, *, model=""):
+    if not provider.web_search_enabled or not provider.configured or not model or client is None:
         logger.info("board_web_search status=disabled")
         return None
     prompt = (
@@ -441,14 +590,16 @@ async def fetch_web_evidence(client, provider, game, query):
     tool_type = "web_search"
     try:
         async with asyncio.timeout(WEB_SEARCH_TIMEOUT_SECONDS):
-            output, reason, source = await _stream_web_search(client, provider, prompt, tool_type)
+            output, reason, source = await _stream_web_search(
+                client, provider, prompt, tool_type, model
+            )
             if output is None and reason == "http_400":
                 logger.warning(
                     "board_web_search status=http_400 tool=web_search fallback=web_search_preview"
                 )
                 tool_type = "web_search_preview"
                 output, reason, source = await _stream_web_search(
-                    client, provider, prompt, tool_type
+                    client, provider, prompt, tool_type, model
                 )
     except TimeoutError:
         output, reason, source = None, "timeout", None
@@ -684,6 +835,7 @@ def create_rule_tools(engine, client=None):
             provider,
             scoped_game,
             turn["question"],
+            model=turn["options"].get("model", ""),
         )
         if output is None:
             return failed("web_search_unverified")
@@ -727,8 +879,13 @@ def create_rule_tools(engine, client=None):
         answer_status: FINAL_STATES,
         used_evidence_ids: Annotated[list[str], Field(max_length=40)],
         runtime: ToolRuntime,
+        matched_quotes: Annotated[list[MatchedQuote], Field(max_length=40)] | None = None,
     ) -> dict:
-        """Confirm the exact applicable evidence IDs before giving the final rule answer."""
+        """Confirm the exact applicable evidence IDs before giving the final rule answer.
+
+        Optionally include matched_quotes with a verbatim short sentence or clause
+        copied directly from each confirmed evidence passage's content for UI highlighting.
+        """
         turn = run_rules.get()
         if turn and not (turn.get("final") or turn.get("error")) and used_evidence_ids:
             saved = turn.get("candidates", {})
@@ -741,7 +898,7 @@ def create_rule_tools(engine, client=None):
             ):
                 consume_repair(turn)
                 return failed(turn.get("error", "rule_evidence_withdrawn"))
-        receipt = finalize(turn, answer_status, used_evidence_ids)
+        receipt = finalize(turn, answer_status, used_evidence_ids, matched_quotes=matched_quotes)
         if turn and receipt["status"] == "succeeded":
             turn.setdefault("finalize_call_id", runtime.tool_call_id)
         return receipt

@@ -31,7 +31,9 @@ def path(app=APPS[0]):
     return f"/v1/apps/{app}/ai/agent"
 
 
-def body(run="run", *, prompt="Remember the setting", **context):
+def body(run="run", *, prompt="Remember the setting", model="test-model", **context):
+    if model is not None:
+        context = {"model": model, **context}
     return {
         "threadId": "thread",
         "runId": run,
@@ -54,6 +56,7 @@ def run_scenario(scenario):
 @asynccontextmanager
 async def endpoint(monkeypatch, output, *, dsn=None):
     monkeypatch.setenv("APP_DATA_AI_API_KEY", "private-provider-fixture")
+    monkeypatch.setenv("APP_DATA_AI_BASE_URL", "https://provider.invalid/v1")
     monkeypatch.delenv("APP_DATA_BOARD_AGENT_CHECKPOINT_DSN", raising=False)
     if dsn:
         monkeypatch.setenv("APP_DATA_AI_CHECKPOINT_DSN", dsn)
