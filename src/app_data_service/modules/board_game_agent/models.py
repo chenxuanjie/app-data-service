@@ -55,6 +55,9 @@ preferences = personal(
         "global_answer_mode", sa.Text, nullable=False, server_default="knowledge_then_direct"
     ),
     sa.Column("use_game_knowledge", sa.Boolean, nullable=False, server_default=sa.false()),
+    sa.Column("account_ai_model", sa.Text, nullable=False, server_default=""),
+    sa.Column("account_ai_reasoning_effort", sa.Text, nullable=False, server_default="low"),
+    sa.Column("account_ai_response_speed", sa.Text, nullable=False, server_default="standard"),
 )
 conversations = personal(
     "conversations",

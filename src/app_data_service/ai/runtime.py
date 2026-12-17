@@ -29,12 +29,13 @@ from app_data_service.applications import application_id
 from .checkpoint import PostgresThreads
 from .lifecycle import RecoveringService
 from .provider import (
-    AGENT_MODELS,
     GENERATION_OPTIONS,
     ProviderSettings,
     ReasoningEffort,
     ServiceTier,
     install_model_discovery,
+    is_valid_model_id,
+    resolve_default_model,
 )
 from .transport import AgentActor, AgentStream
 
@@ -53,7 +54,7 @@ RUN_TIMEOUT_SECONDS = 120
 class GenerationOptions(BaseModel):
     purpose: Literal["chat", "compaction"] = "chat"
     locale: Literal["zh", "en"] = "zh"
-    model: str | None = Field(default=None, max_length=80)
+    model: str | None = Field(default=None, max_length=128)
     effort: ReasoningEffort = "low"
     tier: ServiceTier = "default"
     checkpointMode: Literal["replace", "continue"] = "replace"
@@ -182,7 +183,7 @@ class AssistantService:
             self._initialize,
             self._cleanup,
             self._reset,
-            lambda: bool(self.provider.key),
+            lambda: self.provider.configured,
         )
 
     @asynccontextmanager
@@ -247,7 +248,7 @@ class AssistantService:
         return hashlib.sha256((actor.user_id + "\0" + thread_id).encode()).hexdigest()
 
     def _check_ready(self):
-        if not self.provider.key:
+        if not self.provider.configured:
             raise HTTPException(503, self.profile.missing_provider_code)
         if not self.ready:
             raise HTTPException(503, "assistant_checkpoint_unavailable")
@@ -325,7 +326,7 @@ class AssistantService:
                 "messageId": run.messages[-1].id or run.runId,
                 "text": "",
                 "options": {
-                    "model": context.model or self.provider.model,
+                    "model": context.model,
                     "effort": context.effort,
                     "tier": context.tier,
                     "purpose": context.purpose,
@@ -398,7 +399,9 @@ class AssistantService:
             yield event("RUN_STARTED", **scope)
             yield event("STEP_STARTED", stepName=step)
             try:
-                model = context.model or self.provider.model
+                model = context.model
+                if not model:
+                    raise ValueError("assistant_model_not_configured")
                 instructions = self.profile.instructions(context)
                 if context.purpose == "compaction":
                     instructions = (
@@ -528,8 +531,6 @@ class AssistantService:
         install_model_discovery(
             router,
             path + "/models",
-            allowed_models=AGENT_MODELS,
-            default_model=self.provider.model,
             generation_options=GENERATION_OPTIONS,
         )
 
@@ -559,10 +560,15 @@ class AssistantService:
                 raise HTTPException(422, "assistant_options_invalid") from None
             if body.messages[-1].role != "user":
                 raise HTTPException(422, "assistant_requires_user_message")
-            if (context.model or self.provider.model) not in AGENT_MODELS:
+            if context.model is not None and not is_valid_model_id(context.model):
                 raise HTTPException(422, "assistant_model_unsupported")
             if len(body.model_dump_json().encode()) > 128 * 1024:
                 raise HTTPException(413, "assistant_request_budget")
+            if not context.model:
+                resolved = await resolve_default_model(
+                    self.provider, missing_code=self.profile.missing_provider_code
+                )
+                context = context.model_copy(update={"model": resolved})
             try:
                 key, thread, receipt, messages = await self._admit(body, context, actor)
             except STORAGE_ERRORS:

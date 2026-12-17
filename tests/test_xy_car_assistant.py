@@ -53,7 +53,7 @@ def test_assistant_streams_from_default_provider_for_xy_account(
             )
         assert str(model_request.url) == "https://provider.test/v1/responses"
         payload = json.loads(model_request.content)
-        assert payload["model"] == (selected_model or assistant.DEFAULT_MODEL)
+        assert payload["model"] == (selected_model or "gpt-6-sol")
         assert payload["store"] is False and payload["stream"] is True
         assert payload["max_output_tokens"] == 4096
         assert payload.get("reasoning") == expected_reasoning
@@ -91,13 +91,13 @@ def test_assistant_streams_from_default_provider_for_xy_account(
     assert client.get(models, headers=board_account).status_code == 401
     catalog = client.get(models, headers=xy_account)
     assert catalog.status_code == 200
-    assert catalog.json()["default_model"] == assistant.DEFAULT_MODEL
-    assert [model["id"] for model in catalog.json()["data"]] == ["gpt-6-sol"]
+    assert catalog.json()["default_model"] == "gpt-6-sol"
+    assert [model["id"] for model in catalog.json()["data"]] == ["gpt-6-sol", "unapproved-model"]
     assert catalog.json()["generation_options"] == {
         "efforts": ["automatic", "low", "medium", "high", "xhigh", "max"],
         "tiers": ["default", "fast"],
     }
-    payload = {**RUN, "forwardedProps": {**RUN["forwardedProps"], "model": "unapproved-model"}}
+    payload = {**RUN, "forwardedProps": {**RUN["forwardedProps"], "model": "bad model with space"}}
     assert client.post(assistant.PATH, headers=xy_account, json=payload).status_code == 422
     assert not calls
     payload["forwardedProps"]["model"] = selected_model

@@ -74,8 +74,9 @@ def test_discovery_remains_and_generation_is_retired(monkeypatch):
                     "object": "list",
                     "data": [
                         {"id": "gpt-6.1-sol", "object": "model", "owned_by": "openai"},
-                        {"id": "codex-auto-review", "object": "model", "owned_by": "loomex"},
+                        {"id": "codex-auto-review", "object": "model", "owned_by": "default"},
                     ],
+                    "default_model": "gpt-6.1-sol",
                 }
                 assert str(provider.requests[0].url) == "https://provider.invalid/v1/models"
                 assert (
@@ -107,3 +108,47 @@ def test_model_discovery_errors_release_capacity(monkeypatch, mode, status):
                 await until(provider.all_closed)
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("", ""),
+        ("   ", ""),
+        ("https://provider.invalid/v1/", "https://provider.invalid/v1"),
+        ("http://192.168.1.55:3001/v1", "http://192.168.1.55:3001/v1"),
+        ("http://127.0.0.1:3001/v1", "http://127.0.0.1:3001/v1"),
+        ("http://localhost:3001/v1", "http://localhost:3001/v1"),
+        ("http://new-api:3000/v1", "http://new-api:3000/v1"),
+    ],
+)
+def test_provider_base_url_accepts_https_or_private_http(monkeypatch, raw, expected):
+    monkeypatch.delenv("APP_DATA_BOARD_LOOMEX_BASE_URL", raising=False)
+    if raw:
+        monkeypatch.setenv("APP_DATA_AI_BASE_URL", raw)
+    else:
+        monkeypatch.delenv("APP_DATA_AI_BASE_URL", raising=False)
+    assert loomex.loomex_base_url() == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "http://api.openai.com/v1",
+        "http://8.8.8.8:3001/v1",
+        "http://user:pass@192.168.1.55:3001/v1",
+        "ftp://192.168.1.55:3001/v1",
+        "https://provider.invalid/v1?x=1",
+    ],
+)
+def test_provider_base_url_rejects_public_http_and_credentials(monkeypatch, raw):
+    monkeypatch.setenv("APP_DATA_AI_BASE_URL", raw)
+    with pytest.raises(ValueError):
+        loomex.loomex_base_url()
+
+
+def test_provider_unconfigured_without_base_url(monkeypatch):
+    monkeypatch.setenv("APP_DATA_AI_API_KEY", "fixture-key")
+    monkeypatch.delenv("APP_DATA_AI_BASE_URL", raising=False)
+    monkeypatch.delenv("APP_DATA_BOARD_LOOMEX_BASE_URL", raising=False)
+    assert not loomex.provider_configured()

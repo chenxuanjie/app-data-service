@@ -72,6 +72,7 @@ def test_web_search_requires_completion_and_actual_citations(stage):
                 ProviderSettings("fixture", "https://provider.invalid/v1"),
                 "Example",
                 "How do I set up?",
+                model="test-model",
             )
 
     result = asyncio.run(scenario())
@@ -90,7 +91,7 @@ def test_smart_missing_library_web_scope(monkeypatch, preset, allowed):
     def missing(*args):
         raise rule_agent.rules.RuleSearchError("rules_unavailable", 404)
 
-    async def confirmed(*args):
+    async def confirmed(*args, **kwargs):
         return "supported", [("https://example.org/rules", "Rules")]
 
     monkeypatch.setattr(rule_agent.rules, "pin_revision", lambda _: 1)
@@ -358,6 +359,7 @@ def test_web_search_compat_fallback_text_urls_and_toggle(monkeypatch):
                 ProviderSettings("fixture", "https://provider.invalid/v1"),
                 "cabo",
                 "kamikaze",
+                model="test-model",
             )
         assert calls == ["web_search", "web_search_preview"]
         assert found is not None
@@ -379,6 +381,7 @@ def test_web_search_compat_fallback_text_urls_and_toggle(monkeypatch):
                 ProviderSettings("fixture", "https://provider.invalid/v1"),
                 "cabo",
                 "kamikaze",
+                model="test-model",
             )
         assert server_errors == ["web_search"]
         assert failed is None
@@ -401,6 +404,7 @@ def test_web_search_compat_fallback_text_urls_and_toggle(monkeypatch):
                 ProviderSettings("fixture", "https://provider.invalid/v1"),
                 "cabo",
                 "kamikaze",
+                model="test-model",
             )
         assert rejected is None
 
@@ -416,6 +420,7 @@ def test_web_search_compat_fallback_text_urls_and_toggle(monkeypatch):
                 ),
                 "cabo",
                 "kamikaze",
+                model="test-model",
             )
         assert disabled is None and not called
 

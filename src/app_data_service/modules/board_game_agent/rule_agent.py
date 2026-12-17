@@ -14,7 +14,7 @@ from langchain.tools import ToolRuntime
 from langchain_core.tools import tool
 from pydantic import Field, ValidationError
 
-from app_data_service.ai.provider import DEFAULT_MODEL, ProviderSettings
+from app_data_service.ai.provider import ProviderSettings
 
 from . import rule_search as rules
 
@@ -346,7 +346,7 @@ def _collect_item_citations(item, annotations, fallback_text):
     return checked
 
 
-async def _stream_web_search(client, provider, prompt, tool_type):
+async def _stream_web_search(client, provider, prompt, tool_type, model):
     checked = completed = False
     annotations = {}
     summary = []
@@ -358,7 +358,7 @@ async def _stream_web_search(client, provider, prompt, tool_type):
             provider.base_url + "/responses",
             headers={"Authorization": "Bearer " + provider.key, "Accept": "text/event-stream"},
             json={
-                "model": DEFAULT_MODEL,
+                "model": model,
                 "input": [{"role": "user", "content": prompt}],
                 "tools": [{"type": tool_type}],
                 "reasoning": {"effort": "low"},
@@ -425,8 +425,8 @@ async def _stream_web_search(client, provider, prompt, tool_type):
     return (text[:5000], valid), "ok", source
 
 
-async def fetch_web_evidence(client, provider, game, query):
-    if not provider.web_search_enabled or not provider.key or client is None:
+async def fetch_web_evidence(client, provider, game, query, *, model=""):
+    if not provider.web_search_enabled or not provider.configured or not model or client is None:
         logger.info("board_web_search status=disabled")
         return None
     prompt = (
@@ -441,14 +441,16 @@ async def fetch_web_evidence(client, provider, game, query):
     tool_type = "web_search"
     try:
         async with asyncio.timeout(WEB_SEARCH_TIMEOUT_SECONDS):
-            output, reason, source = await _stream_web_search(client, provider, prompt, tool_type)
+            output, reason, source = await _stream_web_search(
+                client, provider, prompt, tool_type, model
+            )
             if output is None and reason == "http_400":
                 logger.warning(
                     "board_web_search status=http_400 tool=web_search fallback=web_search_preview"
                 )
                 tool_type = "web_search_preview"
                 output, reason, source = await _stream_web_search(
-                    client, provider, prompt, tool_type
+                    client, provider, prompt, tool_type, model
                 )
     except TimeoutError:
         output, reason, source = None, "timeout", None
@@ -684,6 +686,7 @@ def create_rule_tools(engine, client=None):
             provider,
             scoped_game,
             turn["question"],
+            model=turn["options"].get("model", ""),
         )
         if output is None:
             return failed("web_search_unverified")

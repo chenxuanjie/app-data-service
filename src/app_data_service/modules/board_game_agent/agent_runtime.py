@@ -35,7 +35,7 @@ from sqlalchemy import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from typing_extensions import TypedDict
 
-from app_data_service.ai.provider import DEFAULT_MODEL, ProviderSettings, web_search_enabled
+from app_data_service.ai.provider import ProviderSettings, web_search_enabled
 
 from .favorite_rankings import RankingLocale, RankingsUnavailable, read_favorite_rankings
 from .rule_agent import FINALIZE, RULE_TOOLS, consume_repair, create_rule_tools, run_rules
@@ -332,17 +332,23 @@ async def _confirm_rule_turn(request, handler):
 
 
 def _apply_model_options(model, options):
-    if not any(options.get(key) for key in ("model", "effort", "tier")):
-        return model
-    return model.model_copy(
-        update={
-            "model_name": options.get("model", getattr(model, "model_name", DEFAULT_MODEL)),
-            "reasoning": {"effort": options["effort"]}
-            if "effort" in options
-            else getattr(model, "reasoning", None),
-            "service_tier": options.get("tier", getattr(model, "service_tier", None)),
-        }
-    )
+    current = getattr(model, "model_name", None)
+    if any(options.get(key) for key in ("model", "effort", "tier")):
+        target_model = options.get("model", current)
+        if target_model == "":
+            raise ValueError("model_not_configured")
+        return model.model_copy(
+            update={
+                "model_name": target_model,
+                "reasoning": {"effort": options["effort"]}
+                if "effort" in options
+                else getattr(model, "reasoning", None),
+                "service_tier": options.get("tier", getattr(model, "service_tier", None)),
+            }
+        )
+    if current == "":
+        raise ValueError("model_not_configured")
+    return model
 
 
 def _trim_turn_messages(raw_messages):
@@ -591,14 +597,13 @@ async def _client_tool_capability(request, handler):
     )
 
 
-def loomex_model(client: httpx.AsyncClient) -> ChatOpenAI:
+def loomex_model(client: httpx.AsyncClient, *, model: str = "") -> ChatOpenAI:
     provider = ProviderSettings.from_env()
-    key = provider.key
-    if not key:
+    if not provider.configured:
         raise ValueError("loomex_not_configured")
     return ChatOpenAI(
-        model=DEFAULT_MODEL,
-        api_key=key,
+        model=model,
+        api_key=provider.key,
         base_url=provider.base_url,
         http_async_client=client,
         http_socket_options=(),

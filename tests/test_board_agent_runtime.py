@@ -65,7 +65,7 @@ def test_responses_graph_streams_tools_and_checkpoints(monkeypatch, capsys):
     def provider(request):
         assert request.url.path == "/v1/responses"
         body = json.loads(request.content)
-        assert body["model"] == "gpt-6.1-sol"
+        assert body["model"] == "test-model"
         assert body["reasoning"]["effort"] == "low"
         assert body["store"] is False and body["stream"] is True
         assert "previous_response_id" not in body
@@ -88,7 +88,9 @@ def test_responses_graph_streams_tools_and_checkpoints(monkeypatch, capsys):
     async def scenario():
         async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as client:
             agent = agent_runtime.build_agent(
-                None, agent_runtime.loomex_model(client), checkpointer=InMemorySaver()
+                None,
+                agent_runtime.loomex_model(client, model="test-model"),
+                checkpointer=InMemorySaver(),
             )
             start = {"configurable": {"thread_id": "fixture"}}
             checkpoint, ok = await agent_cli.stream_turn(agent, "Who is first?", start)
