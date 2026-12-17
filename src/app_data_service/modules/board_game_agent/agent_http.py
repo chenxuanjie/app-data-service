@@ -50,6 +50,7 @@ from app_data_service.dependencies import Actor
 from .agent_checkpoint import PostgresThreads
 from .agent_runtime import (
     CLIENT_TOOL_NAMES,
+    FINAL_ANSWER_NODE,
     OPEN_RANKINGS,
     RUN_STEP_LIMIT,
     RUN_TIMEOUT_SECONDS,
@@ -78,6 +79,35 @@ SSE_HEARTBEAT_SECONDS: float | None = None
 TURN_TIMEOUT_SECONDS = 180.0
 COMMIT_RESERVE_SECONDS = 5.0
 SSE_HEARTBEAT_COMMENT = ": heartbeat\n\n"
+STREAM_FINAL_CAPABILITY = "stream-final-answer"
+DEFAULT_STREAM_FINAL_ANSWER = True
+STREAM_FINAL_ANSWER: bool | None = None
+
+
+def _stream_final_answer_enabled() -> bool:
+    """Return whether verified post-confirmation final-answer streaming is enabled."""
+    if STREAM_FINAL_ANSWER is not None:
+        return bool(STREAM_FINAL_ANSWER)
+    raw = os.environ.get("APP_DATA_BOARD_AGENT_STREAM_FINAL_ANSWER")
+    if raw is None or not raw.strip():
+        return DEFAULT_STREAM_FINAL_ANSWER
+    lowered = raw.strip().lower()
+    if lowered in ("0", "false", "off", "no", "disabled"):
+        return False
+    if lowered in ("1", "true", "on", "yes", "enabled"):
+        return True
+    return DEFAULT_STREAM_FINAL_ANSWER
+
+
+def _client_supports_stream_final(request: Request | None) -> bool:
+    if request is None:
+        return False
+    raw = (request.headers.get("x-agent-capabilities") or "").strip()
+    if not raw or len(raw) > 256:
+        return False
+    return STREAM_FINAL_CAPABILITY in {
+        token.strip().lower() for token in raw.split(",") if token.strip()
+    }
 
 
 def _heartbeat_interval() -> float:
@@ -306,6 +336,31 @@ def _validate_result(entry, name):
 
 
 class BoardGraphAdapter(LangGraphAgent):
+    def _dispatch_event(self, event):
+        raw = getattr(event, "raw_event", None)
+        meta = raw.get("metadata") if isinstance(raw, dict) else None
+        origin = (
+            (
+                meta.get("langgraph_node"),
+                meta.get("board_final_answer_token"),
+                meta.get("board_final_answer_revision"),
+            )
+            if isinstance(meta, dict)
+            else (None, None, None)
+        )
+        dispatched = super()._dispatch_event(event)
+        if dispatched is not None and dispatched.type.value.startswith("TEXT_MESSAGE_"):
+            origins = getattr(self, "_text_origins", None)
+            if origins is not None:
+                origins[id(dispatched)] = origin
+        return dispatched
+
+    def pop_text_origin(self, event):
+        origins = getattr(self, "_text_origins", None)
+        if origins is None:
+            return (None, None, None)
+        return origins.pop(id(event), (None, None, None))
+
     async def prepare_stream(self, input, agent_state, config):
         prepared = await super().prepare_stream(input, agent_state, config)
         self.graph_stream = prepared.get("stream")
@@ -319,11 +374,13 @@ class BoardGraphAdapter(LangGraphAgent):
 
     async def run(self, input):
         self.graph_stream = None
+        self._text_origins = {}
         try:
             async with aclosing(super().run(input)) as source:
                 async for event in source:
                     yield event
         finally:
+            self._text_origins.clear()
             # The adapter consumes the graph iterator with async for. Closing
             # the outer iterator alone can leave the model's producer running.
             if self.graph_stream is not None:
@@ -582,8 +639,16 @@ class AgentService:
             entry["heartbeats"],
         )
 
-    def _response(self, body, thread, *, correlation_id: str | None = None):
+    def _response(
+        self,
+        body,
+        thread,
+        *,
+        correlation_id: str | None = None,
+        stream_final_answer: bool = False,
+    ):
         corr_id = correlation_id or body.run_id
+        allow_stream_final = bool(stream_final_answer and _stream_final_answer_enabled())
         client_tools = thread.client_tool_names
         if body.resume and thread.pending_tool is None and not client_tools:
             client_tools = [OPEN_RANKINGS]  # Pending checkpoint from before multi-tool support.
@@ -621,6 +686,7 @@ class AgentService:
         model_stop = asyncio.Event()
         effective_timeout = self._effective_run_timeout(body, thread, time())
         heartbeat_s = _heartbeat_interval()
+        emitted_final_message_id = f"{body.run_id}-answer"
 
         async def events():
             nonlocal terminal, committed
@@ -636,6 +702,9 @@ class AgentService:
             stop_token = run_stop.set(model_stop)
             # Work on a copy. Only a committed terminal outcome publishes it.
             turn = deepcopy(thread.rule_turn) if thread.rule_turn else None
+            if turn is not None:
+                # Never inherit an ephemeral final-answer stream binding across runs.
+                turn.pop("final_answer_binding", None)
             delivery_mode = "buffered" if turn is not None else "stream"
             rules_token = run_rules.set(turn)
             metrics_state = {
@@ -647,8 +716,51 @@ class AgentService:
                 "error_category": None,
             }
             metrics_token = run_metrics.set(metrics_state)
-            sanitizer = CitationTextSanitizerBuffer() if turn is None else None
+            sanitizer = CitationTextSanitizerBuffer()
             last_text_message_id: str | None = None
+            finalize_result_forwarded = False
+            pinned_upstream_message_id: str | None = None
+            streamed_final_started = False
+            streamed_final_ended = False
+            pop_origin = getattr(adapter, "pop_text_origin", None)
+
+            def is_verified_final_text(event, origin) -> bool:
+                nonlocal pinned_upstream_message_id
+                if not allow_stream_final or turn is None:
+                    return False
+                if not finalize_result_forwarded or turn.get("error"):
+                    return False
+                confirmed = turn.get("final")
+                binding = turn.get("final_answer_binding")
+                if not isinstance(confirmed, dict) or not isinstance(binding, dict):
+                    return False
+                msg_id = getattr(event, "message_id", None)
+                if not isinstance(msg_id, str) or not msg_id:
+                    return False
+                if (
+                    event.type == "TEXT_MESSAGE_END"
+                    and streamed_final_started
+                    and msg_id == pinned_upstream_message_id
+                ):
+                    return True
+                node, tok, rev = origin
+                if (
+                    node != FINAL_ANSWER_NODE
+                    or not tok
+                    or tok != binding.get("token")
+                    or rev != confirmed.get("publicationRevision")
+                ):
+                    return False
+                if pinned_upstream_message_id is None:
+                    if (
+                        event.type == "TEXT_MESSAGE_START"
+                        and getattr(event, "role", "assistant") != "assistant"
+                    ):
+                        return False
+                    pinned_upstream_message_id = msg_id
+                    return True
+                return msg_id == pinned_upstream_message_id
+
             try:
                 if effective_timeout <= 0:
                     raise TimeoutError("turn_deadline_exhausted")
@@ -682,8 +794,9 @@ class AgentService:
                                     event = task.result()
                                 except StopAsyncIteration:
                                     break
+                                origin = pop_origin(event) if pop_origin else (None, None, None)
                                 if isinstance(event, (RunFinishedEvent, RunErrorEvent)):
-                                    if sanitizer is not None:
+                                    if turn is None:
                                         tail = sanitizer.finish()
                                         if tail:
                                             if first_text_ms is None:
@@ -695,7 +808,28 @@ class AgentService:
                                             yield encoder.encode(
                                                 TextMessageContentEvent(
                                                     message_id=last_text_message_id
-                                                    or f"{body.run_id}-answer",
+                                                    or emitted_final_message_id,
+                                                    delta=tail,
+                                                )
+                                            )
+                                    elif (
+                                        isinstance(event, RunFinishedEvent)
+                                        and streamed_final_started
+                                        and not streamed_final_ended
+                                    ):
+                                        tail = sanitizer.finish()
+                                        if tail:
+                                            if len(text) >= 16384:
+                                                raise ValueError("agent_response_budget")
+                                            if first_text_ms is None:
+                                                first_text_ms = round(
+                                                    (monotonic() - started) * 1000
+                                                )
+                                            text.append(tail)
+                                            body_len += len(tail)
+                                            yield encoder.encode(
+                                                TextMessageContentEvent(
+                                                    message_id=emitted_final_message_id,
                                                     delta=tail,
                                                 )
                                             )
@@ -704,12 +838,107 @@ class AgentService:
                                 if first_event_ms is None:
                                     first_event_ms = round((monotonic() - started) * 1000)
                                 sent_start |= isinstance(event, RunStartedEvent)
-                                if turn is not None and (
-                                    event.type.value.startswith(("TEXT_MESSAGE_", "REASONING_"))
-                                    or event.type in ("MESSAGES_SNAPSHOT", "RAW")
-                                ):
+                                if turn is not None:
+                                    if event.type.value.startswith(
+                                        ("REASONING_", "SUBAGENT_")
+                                    ) or event.type in (
+                                        "MESSAGES_SNAPSHOT",
+                                        "STATE_SNAPSHOT",
+                                        "STATE_DELTA",
+                                        "RAW",
+                                    ):
+                                        continue
+                                    if event.type == "TOOL_CALL_RESULT":
+                                        yield encoder.encode(event)
+                                        if (
+                                            turn.get("finalize_call_id")
+                                            and event.tool_call_id == turn.get("finalize_call_id")
+                                            and turn.get("final")
+                                            and not turn.get("error")
+                                        ):
+                                            finalize_result_forwarded = True
+                                        continue
+                                    if (
+                                        event.type.value.startswith("TOOL_CALL_")
+                                        and finalize_result_forwarded
+                                    ):
+                                        continue
+                                    if event.type.value.startswith("TEXT_MESSAGE_"):
+                                        if not is_verified_final_text(event, origin):
+                                            continue
+                                        if streamed_final_ended:
+                                            continue
+                                        if event.type == "TEXT_MESSAGE_START":
+                                            # Delay TEXT_MESSAGE_START until the first visible
+                                            # sanitized delta so empty/fallback answers never emit
+                                            # stray empty frames.
+                                            continue
+                                        if event.type == "TEXT_MESSAGE_CONTENT":
+                                            clean_delta = sanitizer.add(event.delta)
+                                            if not clean_delta:
+                                                continue
+                                            if len(text) >= 16384:
+                                                raise ValueError("agent_response_budget")
+                                            if not streamed_final_started:
+                                                streamed_final_started = True
+                                                delivery_mode = "stream_verified"
+                                                yield encoder.encode(
+                                                    TextMessageStartEvent(
+                                                        message_id=emitted_final_message_id,
+                                                        role="assistant",
+                                                    )
+                                                )
+                                            if first_text_ms is None:
+                                                first_text_ms = round(
+                                                    (monotonic() - started) * 1000
+                                                )
+                                            text.append(clean_delta)
+                                            body_len += len(clean_delta)
+                                            yield encoder.encode(
+                                                TextMessageContentEvent(
+                                                    message_id=emitted_final_message_id,
+                                                    delta=clean_delta,
+                                                )
+                                            )
+                                            continue
+                                        if event.type == "TEXT_MESSAGE_END":
+                                            tail = sanitizer.finish()
+                                            if tail:
+                                                if len(text) >= 16384:
+                                                    raise ValueError("agent_response_budget")
+                                                if not streamed_final_started:
+                                                    streamed_final_started = True
+                                                    delivery_mode = "stream_verified"
+                                                    yield encoder.encode(
+                                                        TextMessageStartEvent(
+                                                            message_id=emitted_final_message_id,
+                                                            role="assistant",
+                                                        )
+                                                    )
+                                                if first_text_ms is None:
+                                                    first_text_ms = round(
+                                                        (monotonic() - started) * 1000
+                                                    )
+                                                text.append(tail)
+                                                body_len += len(tail)
+                                                yield encoder.encode(
+                                                    TextMessageContentEvent(
+                                                        message_id=emitted_final_message_id,
+                                                        delta=tail,
+                                                    )
+                                                )
+                                            if streamed_final_started:
+                                                streamed_final_ended = True
+                                                yield encoder.encode(
+                                                    TextMessageEndEvent(
+                                                        message_id=emitted_final_message_id
+                                                    )
+                                                )
+                                            continue
+                                        continue
+                                    yield encoder.encode(event)
                                     continue
-                                if event.type == "TEXT_MESSAGE_CONTENT" and sanitizer is not None:
+                                if event.type == "TEXT_MESSAGE_CONTENT":
                                     last_text_message_id = event.message_id
                                     clean_delta = sanitizer.add(event.delta)
                                     if not clean_delta:
@@ -724,7 +953,7 @@ class AgentService:
                                         event.model_copy(update={"delta": clean_delta})
                                     )
                                     continue
-                                if event.type == "TEXT_MESSAGE_END" and sanitizer is not None:
+                                if event.type == "TEXT_MESSAGE_END":
                                     tail = sanitizer.finish()
                                     if tail:
                                         if first_text_ms is None:
@@ -757,101 +986,158 @@ class AgentService:
                             {"configurable": {"thread_id": body.thread_id}}
                         )
                         checkpoint_id = state.config["configurable"]["checkpoint_id"]
-                        scoped_answer = ""
+                        emit_buffered_answer = ""
+                        emit_stream_suffix = ""
+                        committed_delta_text = "".join(text)
+                        parity_mismatch = False
                         if turn is not None and not paused_outcome:
                             messages = state.checkpoint["channel_values"]["messages"]
                             last = messages[-1]
+                            scoped_answer = ""
                             if isinstance(last, AIMessage) and not last.tool_calls:
                                 scoped_answer = sanitize_citation_text(last.text)
                             if turn.get("required") and not turn.get("final"):
                                 turn["error"] = turn.get("error", "rule_evidence_validation_failed")
                                 error_category = "evidence_validation_failed"
                                 scoped_answer = "规则依据校验失败，暂时无法给出裁定。"
-                            text.append(scoped_answer)
-                        async with self.lock:
-                            if thread.stop.is_set():
-                                if thread.cancelled:
-                                    status = "cancelled"
-                                    error_category = "user_cancelled"
+                            if streamed_final_started:
+                                streamed_so_far = "".join(text)
+                                if scoped_answer == streamed_so_far:
+                                    committed_delta_text = scoped_answer
+                                elif not streamed_final_ended and scoped_answer.startswith(
+                                    streamed_so_far
+                                ):
+                                    emit_stream_suffix = scoped_answer[len(streamed_so_far) :]
+                                    committed_delta_text = scoped_answer
                                 else:
-                                    status = "client_disconnected"
-                                    error_category = "client_disconnected"
-                                return
-                            previous = thread.snapshot()
-                            thread.pending = None
-                            thread.paused_run = None
-                            thread.pending_tool = None
-                            thread.paused_checkpoint = None
-                            thread.finished_receipt = thread.receipt
-                            thread.receipt = None
-                            thread.partial_text = sanitize_citation_text(
-                                thread.partial_text + "".join(text)
-                            )
-                            confirmed = (turn or {}).get("final") if not paused_outcome else None
-                            if turn is not None:
-                                thread.rule_turn = turn if paused_outcome else {}
-                                thread.evidence_error = turn.get("error") or turn.get(
-                                    "last_failure"
-                                )
-                                thread.evidence = (confirmed or {}).get("citations", [])
-                            if len(thread.partial_text) > 65536:
-                                thread.partial_text = thread.partial_text[:65536]
-                            if paused_outcome:
-                                paused = outcome.interrupts[0]
-                                thread.pending = paused.id
-                                raw = (paused.metadata or {}).get("langgraph", {}).get("raw", {})
-                                thread.pending_tool = raw.get("tool", OPEN_RANKINGS)
-                                thread.paused_run = body.run_id
-                                thread.expires = time() + INTERRUPT_TTL
-                                thread.paused_checkpoint = checkpoint_id
-                                thread.result = {
-                                    "state": "waiting",
-                                    "messageId": thread.turn,
-                                    "interrupt": paused.model_dump(mode="json", by_alias=True),
-                                }
+                                    parity_mismatch = True
                             else:
-                                thread.committed_checkpoint = checkpoint_id
-                                thread.result = {
-                                    "state": "completed",
-                                    "messageId": thread.turn,
-                                    "text": thread.partial_text,
-                                    "answerStatus": (confirmed or {}).get("answerStatus"),
-                                    "finalizeCallId": (turn or {}).get("finalize_call_id"),
-                                    "publicationRevision": (confirmed or {}).get(
-                                        "publicationRevision"
-                                    ),
-                                    "usedEvidenceIds": (confirmed or {}).get("usedEvidenceIds", []),
-                                    "citations": thread.evidence,
-                                    "evidenceError": thread.evidence_error,
-                                }
-                            thread.touched = time()
-                            thread.active = None
-                            try:
-                                await self._save(body.thread_id, thread)
-                            except (PostgresError, PoolTimeout, OSError):
-                                restored = Thread.restore(previous)
-                                thread.__dict__.update(restored.__dict__)
-                                error_category = "storage_error"
-                                raise
-                            committed = True
-                        if thread.options.get("transient"):
+                                emit_buffered_answer = scoped_answer
+                                committed_delta_text = scoped_answer
+                        if parity_mismatch:
+                            error_category = "stream_parity_mismatch"
+                            logger.warning(
+                                "board_agent stream_parity_mismatch run_id=%s", body.run_id
+                            )
+                        else:
                             async with self.lock:
-                                await self._remove_thread(body.thread_id)
-                        status = "waiting" if paused_outcome else "ok"
-                        if scoped_answer:
-                            message_id = f"{body.run_id}-answer"
-                            yield encoder.encode(
-                                TextMessageStartEvent(message_id=message_id, role="assistant")
-                            )
-                            if first_text_ms is None:
-                                first_text_ms = round((monotonic() - started) * 1000)
-                            body_len += len(scoped_answer)
-                            yield encoder.encode(
-                                TextMessageContentEvent(message_id=message_id, delta=scoped_answer)
-                            )
-                            yield encoder.encode(TextMessageEndEvent(message_id=message_id))
-                        yield encoder.encode(terminal)
-                        return
+                                if thread.stop.is_set():
+                                    if thread.cancelled:
+                                        status = "cancelled"
+                                        error_category = "user_cancelled"
+                                    else:
+                                        status = "client_disconnected"
+                                        error_category = "client_disconnected"
+                                    return
+                                previous = thread.snapshot()
+                                thread.pending = None
+                                thread.paused_run = None
+                                thread.pending_tool = None
+                                thread.paused_checkpoint = None
+                                thread.finished_receipt = thread.receipt
+                                thread.receipt = None
+                                thread.partial_text = sanitize_citation_text(
+                                    thread.partial_text + committed_delta_text
+                                )
+                                confirmed = (
+                                    (turn or {}).get("final") if not paused_outcome else None
+                                )
+                                if turn is not None:
+                                    if paused_outcome:
+                                        paused_turn = {
+                                            k: v
+                                            for k, v in turn.items()
+                                            if k != "final_answer_binding"
+                                        }
+                                        thread.rule_turn = paused_turn
+                                    else:
+                                        thread.rule_turn = {}
+                                    thread.evidence_error = turn.get("error") or turn.get(
+                                        "last_failure"
+                                    )
+                                    thread.evidence = (confirmed or {}).get("citations", [])
+                                if len(thread.partial_text) > 65536:
+                                    thread.partial_text = thread.partial_text[:65536]
+                                if paused_outcome:
+                                    paused = outcome.interrupts[0]
+                                    thread.pending = paused.id
+                                    raw = (
+                                        (paused.metadata or {}).get("langgraph", {}).get("raw", {})
+                                    )
+                                    thread.pending_tool = raw.get("tool", OPEN_RANKINGS)
+                                    thread.paused_run = body.run_id
+                                    thread.expires = time() + INTERRUPT_TTL
+                                    thread.paused_checkpoint = checkpoint_id
+                                    thread.result = {
+                                        "state": "waiting",
+                                        "messageId": thread.turn,
+                                        "interrupt": paused.model_dump(mode="json", by_alias=True),
+                                    }
+                                else:
+                                    thread.committed_checkpoint = checkpoint_id
+                                    thread.result = {
+                                        "state": "completed",
+                                        "messageId": thread.turn,
+                                        "text": thread.partial_text,
+                                        "answerStatus": (confirmed or {}).get("answerStatus"),
+                                        "finalizeCallId": (turn or {}).get("finalize_call_id"),
+                                        "publicationRevision": (confirmed or {}).get(
+                                            "publicationRevision"
+                                        ),
+                                        "usedEvidenceIds": (confirmed or {}).get(
+                                            "usedEvidenceIds", []
+                                        ),
+                                        "citations": thread.evidence,
+                                        "evidenceError": thread.evidence_error,
+                                    }
+                                thread.touched = time()
+                                thread.active = None
+                                try:
+                                    await self._save(body.thread_id, thread)
+                                except (PostgresError, PoolTimeout, OSError):
+                                    restored = Thread.restore(previous)
+                                    thread.__dict__.update(restored.__dict__)
+                                    error_category = "storage_error"
+                                    raise
+                                committed = True
+                            if thread.options.get("transient"):
+                                async with self.lock:
+                                    await self._remove_thread(body.thread_id)
+                            status = "waiting" if paused_outcome else "ok"
+                            if emit_buffered_answer:
+                                yield encoder.encode(
+                                    TextMessageStartEvent(
+                                        message_id=emitted_final_message_id, role="assistant"
+                                    )
+                                )
+                                if first_text_ms is None:
+                                    first_text_ms = round((monotonic() - started) * 1000)
+                                body_len += len(emit_buffered_answer)
+                                yield encoder.encode(
+                                    TextMessageContentEvent(
+                                        message_id=emitted_final_message_id,
+                                        delta=emit_buffered_answer,
+                                    )
+                                )
+                                yield encoder.encode(
+                                    TextMessageEndEvent(message_id=emitted_final_message_id)
+                                )
+                            elif streamed_final_started:
+                                if emit_stream_suffix and not streamed_final_ended:
+                                    body_len += len(emit_stream_suffix)
+                                    yield encoder.encode(
+                                        TextMessageContentEvent(
+                                            message_id=emitted_final_message_id,
+                                            delta=emit_stream_suffix,
+                                        )
+                                    )
+                                if not streamed_final_ended:
+                                    streamed_final_ended = True
+                                    yield encoder.encode(
+                                        TextMessageEndEvent(message_id=emitted_final_message_id)
+                                    )
+                            yield encoder.encode(terminal)
+                            return
                 error_category = (
                     error_category or metrics_state.get("error_category") or "protocol_error"
                 )
@@ -1072,7 +1358,12 @@ class AgentService:
                 except (PostgresError, PoolTimeout, OSError) as error:
                     logger.error("board_agent checkpoint_error=%s", type(error).__name__)
                     raise HTTPException(503, "agent_unavailable") from None
-            return self._response(body, thread, correlation_id=corr_id)
+            return self._response(
+                body,
+                thread,
+                correlation_id=corr_id,
+                stream_final_answer=_client_supports_stream_final(request),
+            )
 
         @router.get(path + "/{thread_id}")
         async def status(thread_id: str, actor: AgentActor, request: Request, response: Response):

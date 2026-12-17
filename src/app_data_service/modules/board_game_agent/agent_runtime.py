@@ -3,12 +3,19 @@
 import asyncio
 import logging
 from contextvars import ContextVar
+from copy import deepcopy
+from secrets import token_hex
 from time import monotonic
 from typing import Annotated, Literal
 
 import httpx
 from langchain.agents import create_agent
-from langchain.agents.middleware import ModelResponse, wrap_model_call, wrap_tool_call
+from langchain.agents.middleware import (
+    ModelResponse,
+    before_model,
+    wrap_model_call,
+    wrap_tool_call,
+)
 from langchain.tools import ToolRuntime
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import (
@@ -36,11 +43,13 @@ from .rule_agent import FINALIZE, RULE_TOOLS, consume_repair, create_rule_tools,
 logger = logging.getLogger(__name__)
 
 OPEN_RANKINGS = "open_rankings"
+FINAL_ANSWER_MIDDLEWARE_NAME = "final_answer"
+FINAL_ANSWER_NODE = f"{FINAL_ANSWER_MIDDLEWARE_NAME}.before_model"
 
 run_stop = ContextVar[asyncio.Event | None]("board_agent_run_stop", default=None)
 run_metrics = ContextVar[dict | None]("board_agent_run_metrics", default=None)
 RUN_TIMEOUT_SECONDS = 150
-RUN_STEP_LIMIT = 12
+RUN_STEP_LIMIT = 20
 
 
 class UpstreamTimeoutError(TimeoutError):
@@ -322,34 +331,29 @@ async def _confirm_rule_turn(request, handler):
     return ModelResponse([AIMessage(content="规则依据校验失败，暂时无法给出裁定。")])
 
 
-@wrap_model_call
-async def _client_tool_capability(request, handler):
-    options = (request.runtime.context or {}).get("run_options", {})
-    settings = {**request.model_settings, "parallel_tool_calls": False}
-    if any(options.get(key) for key in ("model", "effort", "tier")):
-        request = request.override(
-            model=request.model.model_copy(
-                update={
-                    "model_name": options.get(
-                        "model", getattr(request.model, "model_name", DEFAULT_MODEL)
-                    ),
-                    "reasoning": {"effort": options["effort"]}
-                    if "effort" in options
-                    else getattr(request.model, "reasoning", None),
-                    "service_tier": options.get(
-                        "tier", getattr(request.model, "service_tier", None)
-                    ),
-                }
-            )
-        )
-    recent = request.messages[
+def _apply_model_options(model, options):
+    if not any(options.get(key) for key in ("model", "effort", "tier")):
+        return model
+    return model.model_copy(
+        update={
+            "model_name": options.get("model", getattr(model, "model_name", DEFAULT_MODEL)),
+            "reasoning": {"effort": options["effort"]}
+            if "effort" in options
+            else getattr(model, "reasoning", None),
+            "service_tier": options.get("tier", getattr(model, "service_tier", None)),
+        }
+    )
+
+
+def _trim_turn_messages(raw_messages):
+    recent = raw_messages[
         max(
-            (i for i, message in enumerate(request.messages) if isinstance(message, HumanMessage)),
+            (i for i, message in enumerate(raw_messages) if isinstance(message, HumanMessage)),
             default=0,
         ) :
     ]
     messages = trim_messages(
-        request.messages,
+        raw_messages,
         max_tokens=96000,
         token_counter=lambda items: sum(
             len(str(message.content).encode("utf-8")) for message in items
@@ -358,8 +362,11 @@ async def _client_tool_capability(request, handler):
     )
     if len(messages) < len(recent):
         raise ValueError("agent_context_budget")
-    system = request.system_message
-    turn = run_rules.get()
+    return messages
+
+
+def _build_system_message(base_system, options, *, confirmed=None):
+    system = base_system
     edition = options.get("edition_id")
     mode = options.get("answer_mode", "official_only")
     if edition:
@@ -428,6 +435,125 @@ async def _client_tool_capability(request, handler):
                 "Unmarked printing alone does not justify web search."
             )
         )
+    if confirmed is not None:
+        base_text = system.content if isinstance(system.content, str) else SYSTEM_PROMPT
+        system = SystemMessage(
+            content=(
+                base_text + " Final answer mode: evidence is already finalized and frozen. "
+                f"Publication revision: {confirmed.get('publicationRevision')!r}. "
+                f"Answer status: {confirmed.get('answerStatus')!r}. "
+                f"Confirmed evidence IDs: {list(confirmed.get('usedEvidenceIds', ()))!r}. "
+                "Write the final answer directly using only the confirmed evidence and status; "
+                "do not call any tools and do not print internal evidence IDs or citation markers."
+            )
+        )
+    return system
+
+
+async def _invoke_model_with_stop(call_factory, model_label):
+    started = monotonic()
+    metrics = run_metrics.get()
+    if metrics is not None:
+        metrics["model_calls"] = metrics.get("model_calls", 0) + 1
+    try:
+        stop = run_stop.get()
+        if stop is None:
+            return await call_factory()
+        model_call = asyncio.create_task(call_factory())
+        stopping = asyncio.create_task(stop.wait())
+        try:
+            await asyncio.wait({model_call, stopping}, return_when=asyncio.FIRST_COMPLETED)
+            if stop.is_set():
+                model_call.cancel()
+            return await model_call
+        finally:
+            stopping.cancel()
+            if not model_call.done():
+                model_call.cancel()
+            await asyncio.gather(model_call, stopping, return_exceptions=True)
+    except (APITimeoutError, httpx.TimeoutException):
+        if metrics is not None:
+            metrics["error_category"] = "upstream_timeout"
+        logger.warning("board_agent model_error=upstream_timeout")
+        raise UpstreamTimeoutError("upstream_read_timeout") from None
+    except (OpenAIError, ValueError) as error:
+        if metrics is not None:
+            metrics["error_category"] = "model_error"
+        logger.warning("board_agent model_error=%s", type(error).__name__)
+        raise RuntimeError("model_request_failed") from None
+    finally:
+        provider_ms = round((monotonic() - started) * 1000)
+        if metrics is not None:
+            metrics["model_ms"] = metrics.get("model_ms", 0) + provider_ms
+        logger.info(
+            "board_agent model=%s provider_call_ms=%d",
+            model_label,
+            provider_ms,
+        )
+
+
+def _create_final_answer_middleware(base_model: BaseChatModel):
+    """Dedicated final-answer node bound to confirmed evidence with tools disabled."""
+
+    @before_model(can_jump_to=["end"], name=FINAL_ANSWER_MIDDLEWARE_NAME)
+    async def final_answer(state, runtime):
+        turn = run_rules.get()
+        if not turn or not turn.get("final") or turn.get("error"):
+            return None
+        confirmed = deepcopy(turn["final"])
+        options = (runtime.context or {}).get("run_options", {})
+        messages = _trim_turn_messages(state["messages"])
+        system = _build_system_message(
+            SystemMessage(content=SYSTEM_PROMPT), options, confirmed=confirmed
+        )
+        configured = _apply_model_options(base_model, options)
+        stream_token = token_hex(8)
+        revision = confirmed.get("publicationRevision")
+        turn["final_answer_binding"] = {
+            "token": stream_token,
+            "node": FINAL_ANSWER_NODE,
+            "publication_revision": revision,
+            "answer_status": confirmed.get("answerStatus"),
+            "finalize_call_id": turn.get("finalize_call_id"),
+            "evidence_ids": list(confirmed.get("usedEvidenceIds", ())),
+        }
+        response = await _invoke_model_with_stop(
+            lambda: configured.ainvoke(
+                [system, *messages],
+                config={
+                    "metadata": {
+                        "board_final_answer_token": stream_token,
+                        "board_final_answer_revision": revision,
+                    }
+                },
+            ),
+            getattr(configured, "model_name", type(configured).__name__),
+        )
+        if isinstance(response, AIMessage):
+            final_message = (
+                AIMessage(content=response.text, id=response.id)
+                if response.tool_calls
+                else response
+            )
+        else:
+            final_message = AIMessage(content=str(getattr(response, "content", "")))
+        return {"messages": [final_message], "jump_to": "end"}
+
+    return final_answer
+
+
+@wrap_model_call
+async def _client_tool_capability(request, handler):
+    options = (request.runtime.context or {}).get("run_options", {})
+    settings = {**request.model_settings, "parallel_tool_calls": False}
+    configured = _apply_model_options(request.model, options)
+    if configured is not request.model:
+        request = request.override(model=configured)
+    messages = _trim_turn_messages(request.messages)
+    turn = run_rules.get()
+    edition = options.get("edition_id")
+    mode = options.get("answer_mode", "official_only")
+    system = _build_system_message(request.system_message, options)
     tools = [
         rule_tool
         for rule_tool in request.tools
@@ -459,45 +585,10 @@ async def _client_tool_capability(request, handler):
         model_settings=settings,
         tool_choice=tool_choice,
     )
-    started = monotonic()
-    metrics = run_metrics.get()
-    if metrics is not None:
-        metrics["model_calls"] = metrics.get("model_calls", 0) + 1
-    try:
-        stop = run_stop.get()
-        if stop is None:
-            return await handler(request)
-        model_call = asyncio.create_task(handler(request))
-        stopping = asyncio.create_task(stop.wait())
-        try:
-            await asyncio.wait({model_call, stopping}, return_when=asyncio.FIRST_COMPLETED)
-            if stop.is_set():
-                model_call.cancel()
-            return await model_call
-        finally:
-            stopping.cancel()
-            if not model_call.done():
-                model_call.cancel()
-            await asyncio.gather(model_call, stopping, return_exceptions=True)
-    except (APITimeoutError, httpx.TimeoutException):
-        if metrics is not None:
-            metrics["error_category"] = "upstream_timeout"
-        logger.warning("board_agent model_error=upstream_timeout")
-        raise UpstreamTimeoutError("upstream_read_timeout") from None
-    except (OpenAIError, ValueError) as error:
-        if metrics is not None:
-            metrics["error_category"] = "model_error"
-        logger.warning("board_agent model_error=%s", type(error).__name__)
-        raise RuntimeError("model_request_failed") from None
-    finally:
-        provider_ms = round((monotonic() - started) * 1000)
-        if metrics is not None:
-            metrics["model_ms"] = metrics.get("model_ms", 0) + provider_ms
-        logger.info(
-            "board_agent model=%s provider_call_ms=%d",
-            getattr(request.model, "model_name", type(request.model).__name__),
-            provider_ms,
-        )
+    return await _invoke_model_with_stop(
+        lambda: handler(request),
+        getattr(request.model, "model_name", type(request.model).__name__),
+    )
 
 
 def loomex_model(client: httpx.AsyncClient) -> ChatOpenAI:
@@ -612,7 +703,12 @@ def build_agent(
     return create_agent(
         model,
         tools,
-        middleware=[_client_tool_capability, _confirm_rule_turn, _freeze_rule_tools]
+        middleware=[
+            _create_final_answer_middleware(model),
+            _client_tool_capability,
+            _confirm_rule_turn,
+            _freeze_rule_tools,
+        ]
         if client_tools
         else [],
         context_schema=ClientCapabilities if client_tools else None,
