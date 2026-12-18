@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "game_id": "dup-game",
+  "game_slug": "dup_game",
+  "game_title": "重复 ID 测试",
+  "language": "zh-Hans",
+  "item_count": 2,
+  "items": [
+    {
+      "id": "faq.same-id",
+      "order": 1,
+      "question": "问题一",
+      "body_markdown": "回答一。",
+      "authority": "official",
+      "content_origin": "original",
+      "ruleset_ids": [
+        "unknown"
+      ],
+      "ruleset_labels": [
+        "未标印次"
+      ],
+      "sources": []
+    },
+    {
+      "id": "faq.same-id",
+      "order": 2,
+      "question": "问题二",
+      "body_markdown": "回答二。",
+      "authority": "official",
+      "content_origin": "original",
+      "ruleset_ids": [
+        "unknown"
+      ],
+      "ruleset_labels": [
+        "未标印次"
+      ],
+      "sources": []
+    }
+  ]
+}

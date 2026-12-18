@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from . import catalog_models as m
 from .catalog_service import edition_row, public_snapshot
+from .generated_faq import FAQ_PATH
 
 AnswerMode = Literal["official_only", "library_all", "smart_supplement"]
 Intent = Literal["ruling", "exclude", "inquiry", "compare"]
@@ -379,6 +380,53 @@ def _potential_conflicts(rows):
     ]
 
 
+def _reader_faq(row):
+    return (
+        row["id"] == f"{row['edition_id']}:derived:faq"
+        and row["path"] == FAQ_PATH
+        and row["document_type"] == "faq"
+        and row["origin"] == "compiled"
+        and row["source_class"] == "official"
+        and row["expansion_id"] is None
+        and row["visibility"] == "public"
+        and row["enabled"]
+        and row["status"] == "available"
+    )
+
+
+def _faq_index(connection, edition, available):
+    """Resolve actual reader membership at the pinned revision, never by chunk name."""
+    key = f"{edition['id']}:derived:faq"
+    if key not in available or not _reader_faq(available[key]):
+        return {}
+    files = m.file_bodies
+    resources = m.resources
+    pinned = (
+        connection.execute(
+            sa.select(resources, files.c.json_body["items"].label("items"))
+            .join(files, files.c.sha256 == resources.c.file_sha256)
+            .where(
+                resources.c.batch_id == edition["batch_id"],
+                resources.c.edition_id == edition["id"],
+                resources.c.id == key,
+            )
+        )
+        .mappings()
+        .one_or_none()
+    )
+    # A legacy or file-only publication has no verifiable SQL item index.
+    if not pinned or not _reader_faq(pinned) or not pinned["items"]:
+        return {}
+    return {
+        item["id"]: {
+            "resourceId": key,
+            "fileSha256": pinned["file_sha256"],
+            "sources": {s["permalink"]: s["source_id"] for s in item["sources"]},
+        }
+        for item in pinned["items"]
+    }
+
+
 def _references(connection, current, edition, refs):
     ids = {ref.get("resource_id") for ref in refs} - {None}
     if not ids:
@@ -387,7 +435,7 @@ def _references(connection, current, edition, refs):
     return {
         row["id"]: row
         for row in _rows(connection, m.resources, head_row)
-        if row["id"] in ids and row["ai_enabled"]
+        if row["id"] in ids and (row["ai_enabled"] or _reader_faq(row))
     }
 
 
@@ -401,7 +449,39 @@ def _applicable_refs(row, group, current_resources):
     ]
 
 
-def _cite(result, row, group, expansions, current_resources):
+def _attach_faq(citation, row, ref, faq_items):
+    item = faq_items.get(row["chunk_id"])
+    if (
+        not item
+        or row["content_type"] != "faq"
+        or row["source_authority"] != "official"
+        or ref["authority"] != "official"
+        or row["expansion_id"]
+        or row["requires_expansion_ids"]
+    ):
+        return
+    link = ref.get("permalink")
+    if link:
+        # The public summary can name the source even when its archive is private.
+        source = item["sources"].get(link)
+        if not source or ref.get("source_id") not in (None, source):
+            return
+        citation["sourceId"] = source
+    elif item["sources"]:
+        return
+    else:
+        for field in ("url", "rects", "anchorText", "page", "pageEnd"):
+            citation.pop(field, None)
+    citation.update(
+        sourceType="faq",
+        documentType="faq",
+        faqItemId=row["chunk_id"],
+        resourceId=item["resourceId"],
+        fileSha256=item["fileSha256"],
+    )
+
+
+def _cite(result, row, group, expansions, current_resources, faq_items=None):
     output = []
     for ref in _applicable_refs(row, group, current_resources):
         source = ref.get("resource_id")
@@ -461,6 +541,8 @@ def _cite(result, row, group, expansions, current_resources):
                     ]
                 if isinstance(ref.get("anchor_text"), str) and ref["anchor_text"]:
                     citation["anchorText"] = ref["anchor_text"]
+        if faq_items:
+            _attach_faq(citation, row, ref, faq_items)
         by_value = next(
             (
                 old
@@ -524,6 +606,7 @@ def _read(engine, options, *, query=None, section_ids=None, limit=5, toc=False):
             "potential_conflicts": [],
             "ranked_matches": [],
         }
+        faq_items = None
         for group in groups:
             base = _chunks(edition, group, options)
             eligible_ids = set(connection.scalars(base.with_only_columns(m.rule_chunks.c.chunk_id)))
@@ -582,15 +665,16 @@ def _read(engine, options, *, query=None, section_ids=None, limit=5, toc=False):
             notes = list(
                 _notes(connection, edition, group, options, [row["chunk_id"] for row in rows])
             )
-            current_resources = _references(
-                connection,
-                current,
-                edition,
-                [ref for row in (*rows, *notes) for ref in row["evidence_refs"]],
-            )
+            refs = [ref for row in (*rows, *notes) for ref in row["evidence_refs"]]
+            need_faq = faq_items is None and any(row["content_type"] == "faq" for row in rows)
+            if need_faq:
+                refs.append({"resource_id": f"{edition['id']}:derived:faq"})
+            current_resources = _references(connection, current, edition, refs)
+            if need_faq:
+                faq_items = _faq_index(connection, edition, current_resources)
             visible = set()
             for row in rows:
-                ids = _cite(result, row, group, expansions, current_resources)
+                ids = _cite(result, row, group, expansions, current_resources, faq_items)
                 if not ids:
                     continue
                 visible.add(row["chunk_id"])
@@ -720,18 +804,46 @@ def revalidate_citations(engine, scope, citations):
         edition = edition_row(connection, scope["publication_revision"], scope["edition_id"])
         if edition is None or edition_row(connection, current, scope["edition_id"]) is None:
             return False
-        refs = [
-            {"resource_id": citation["resourceId"], "file_sha256": citation["fileSha256"]}
-            for citation in citations
-            if citation.get("resourceId")
-        ]
+        refs = [{"resource_id": c["resourceId"]} for c in citations if c.get("resourceId")]
         available = _references(connection, current, edition, refs)
         pinned = {
-            (row["id"], row["file_sha256"])
+            row["id"]: row
             for row in _rows(connection, m.resources, edition)
-            if row["ai_enabled"]
+            if row["ai_enabled"] or _reader_faq(row)
         }
-        return all(
-            ref["resource_id"] in available and (ref["resource_id"], ref["file_sha256"]) in pinned
-            for ref in refs
-        )
+        faq_items = None
+        for citation in citations:
+            key = citation.get("resourceId")
+            if citation.get("faqItemId") or citation.get("documentType") == "faq":
+                if key != f"{edition['id']}:derived:faq":
+                    return False
+            if not key:
+                continue
+            if key not in available or key not in pinned:
+                return False
+            if pinned[key]["file_sha256"] != citation.get("fileSha256"):
+                return False
+            if _reader_faq(pinned[key]):
+                if faq_items is None:
+                    faq_items = _faq_index(connection, edition, available)
+                if not _valid_faq(citation, faq_items, scope["publication_revision"]):
+                    return False
+        return True
+
+
+def _valid_faq(citation, faq_items, revision):
+    item = faq_items.get(citation.get("faqItemId"))
+    if (
+        not item
+        or citation.get("publicationRevision") != revision
+        or citation.get("documentType") != "faq"
+        or citation.get("sourceType") != "faq"
+        or citation.get("sourceAuthority") != "official"
+    ):
+        return False
+    link = citation.get("permalink")
+    if citation.get("url") != link:
+        return False
+    if not item["sources"]:
+        return not link
+    return link in item["sources"] and item["sources"][link] == citation.get("sourceId")

@@ -160,7 +160,9 @@ class CatalogFiles:
         attachment = Path(name).suffix.lower() in {".html", ".svg"}
         response = FileResponse(
             path,
-            media_type=mimetypes.guess_type(name)[0] or "application/octet-stream",
+            media_type="application/json"
+            if name == "faq.json"
+            else mimetypes.guess_type(name)[0] or "application/octet-stream",
             headers=headers,
             filename=name,
             content_disposition_type="attachment" if attachment else "inline",

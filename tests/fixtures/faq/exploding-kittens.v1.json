@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "game_id": "exploding-kittens",
+  "game_slug": "exploding_kittens",
+  "game_title": "炸弹猫咪",
+  "game_subtitle": "Exploding Kittens",
+  "language": "zh-Hans",
+  "item_count": 2,
+  "items": [
+    {
+      "id": "faq.defuse-attack",
+      "order": 1,
+      "section_path": "未标印次的官方 FAQ > 受攻击后拆除只结算一个回合 (Defuse during multiple turns)",
+      "question": "被攻击后我需要连续进行 2 个回合。如果在第一回合抽到爆炸猫牌并将其拆除，这会只结束 1 个回合，还是两个回合都结束？",
+      "body_markdown": "拆除牌只会结束当前这 1 个回合，尚未进行的额外回合仍必须继续完成。若要避开剩余的额外回合，只能按规则打出自己的攻击牌（官方支持页另提及用于一次避开多回合的其他避回合牌，未在此登记为基础版卡牌）。",
+      "authority": "official",
+      "content_origin": "local_summary",
+      "ruleset_ids": [
+        "unknown"
+      ],
+      "ruleset_labels": [
+        "未标印次"
+      ],
+      "sources": [
+        {
+          "source_id": "faq-defuse-attack",
+          "title": "Defuse Card/Attack turns",
+          "permalink": "https://exploding-kittens.gorgias.help/en-US/defuse-cardattack-turns-9456353",
+          "authority": "official",
+          "retrieved_at": "2026-12-15"
+        }
+      ]
+    },
+    {
+      "id": "faq.defuse-draw",
+      "order": 2,
+      "section_path": "未标印次的官方 FAQ > 拆除后不再抽牌 (Drawing after Defuse)",
+      "question": "打出拆除牌后，我本回合还需要再抽一张牌吗？",
+      "body_markdown": "不需要。该次抽牌已经发生；打出拆除牌并将爆炸猫牌放回抽牌堆后，当前回合即告结束，无须再抽另一张牌。若另有未完成的受攻击额外回合，则按后续各回合分别处理。",
+      "authority": "official",
+      "content_origin": "local_summary",
+      "ruleset_ids": [
+        "unknown"
+      ],
+      "ruleset_labels": [
+        "未标印次"
+      ],
+      "sources": [
+        {
+          "source_id": "faq-defuse-draw",
+          "title": "Draw after defuse?",
+          "permalink": "https://exploding-kittens.gorgias.help/en-US/draw-after-defuse-9456371",
+          "authority": "official",
+          "retrieved_at": "2026-12-15"
+        }
+      ]
+    }
+  ]
+}
