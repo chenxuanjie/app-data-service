@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import os
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -9,6 +11,7 @@ from test_board_catalog import BASE, inputs, write_json
 from test_board_catalog import catalog as catalog_fixture
 
 from app_data_service.modules.board_game_agent import catalog_models as m
+from app_data_service.modules.board_game_agent import library_v2_import as v2
 from app_data_service.modules.board_game_agent.catalog_import import (
     LibraryPlan,
     plan_library,
@@ -203,3 +206,272 @@ def test_bad_memory_blob_does_not_leave_staging_or_destination(tmp_path):
     with pytest.raises(ValueError, match="existing_blob_integrity_failure"):
         _copy_files(plan, tmp_path)
     assert destination.read_bytes() == b"broken"
+
+
+@pytest.fixture
+def faq_record(tmp_path):
+    directory = tmp_path / "games" / GAME
+    directory.mkdir(parents=True)
+    (directory / "game.yaml").write_text("fixture")
+    (directory / "faq.md").write_text("fixture")
+    doc = {
+        "id": "faq",
+        "content_type": "faq",
+        "source_authority": "official",
+        "file": "faq.md",
+        "ai_enabled": False,
+        "source_language": "en",
+        "language": "zh-Hans",
+        "visibility": "public",
+        "publish_reader_doc": True,
+        "derived_from": [],
+        "content_origin": "local_summary",
+    }
+    ref = {
+        "kind": "web_page",
+        "source_id": "web",
+        "authority": "official",
+        "permalink": "https://example.com/faq",
+        "title": "Official",
+        "quote": "private excerpt",
+        "file": "raw/hidden.html",
+    }
+    chunk = {
+        "id": "faq.answer",
+        "doc": "faq",
+        "content_type": "faq",
+        "authority": "official",
+        "visibility": "public",
+        "expansion_id": None,
+        "requires_expansion_ids": [],
+        "ruleset_ids": ["unknown"],
+        "content_origin": "local_summary",
+        "ai_enabled": False,
+        "section_path": "FAQ",
+        "title": "Fallback",
+        "tags": [],
+        "overrides_chunk_ids": [],
+        "content": "**问**: 问题\n\n**答**：回答",
+        "evidence_refs": [ref],
+    }
+    return {
+        "game": {
+            "id": GAME,
+            "slug": SLUG,
+            "titles": {"zhHans": "炸弹猫咪", "en": "Exploding Kittens"},
+            "schema_version": 2,
+            "edition_code": "example",
+            "display": {
+                "sort_order": 0,
+                "enabled": True,
+                "card_accent": "",
+                "score": "",
+                "supported_players": [2],
+                "recommended_player": 2,
+                "locales": {},
+                "categories": [],
+            },
+            "sources": [
+                {
+                    "id": "web",
+                    "file": None,
+                    "authority": "official",
+                    "visibility": "archive_only",
+                    "ai_enabled": False,
+                    "publish_file": False,
+                    "status": "available",
+                    "kind": "faq",
+                }
+            ],
+            "rulesets": [],
+            "glossary": [],
+            "rule_docs": [doc],
+        },
+        "chunks": {"faq.answer": chunk},
+        "notes": {},
+    }
+
+
+def build_plan(root, record):
+    plan = LibraryPlan(root)
+    v2._records(plan, record, f"games/{GAME}/")
+    return plan
+
+
+def generated(plan):
+    assert not plan.errors, plan.errors
+    row = next(r for r in plan.rows[m.resources.name] if r["id"] == KEY)
+    data = plan.files[row["file_sha256"]]["content_bytes"]
+    assert hashlib.sha256(data).hexdigest() == row["file_sha256"]
+    return data
+
+
+@pytest.mark.parametrize(
+    ("level", "field", "value"),
+    [
+        ("doc", "visibility", "archive_only"),
+        ("doc", "publish_reader_doc", False),
+        ("doc", "source_authority", "community"),
+        ("doc", "language", "en"),
+        ("doc", "content_type", "rule"),
+        ("doc", "expansion_id", "a"),
+        ("doc", "content_origin", "local_translation"),
+        ("chunk", "content_type", "diff"),
+        ("chunk", "content_type", "ruling"),
+        ("chunk", "authority", "designer_ruling"),
+        ("chunk", "authority", "community"),
+        ("chunk", "visibility", "archive_only"),
+        ("chunk", "expansion_id", "extra"),
+        ("chunk", "requires_expansion_ids", ["a"]),
+        ("source", "status", "missing"),
+    ],
+)
+def test_reader_exclusions(tmp_path, faq_record, level, field, value):
+    target = {
+        "doc": faq_record["game"]["rule_docs"][0],
+        "chunk": faq_record["chunks"]["faq.answer"],
+        "source": faq_record["game"]["sources"][0],
+    }[level]
+    target[field] = value
+    plan = build_plan(tmp_path, faq_record)
+    assert all(r["id"] != KEY for r in plan.rows[m.resources.name])
+    assert len(plan.rows[m.rule_chunks.name]) == 1
+
+
+def test_mixed_document_and_stable_order(tmp_path, faq_record):
+    game = faq_record["game"]
+    game["rulesets"] = [
+        {
+            "id": key,
+            "source_id": "web",
+            "label": key.upper(),
+            "aliases": [],
+            "language": "en",
+            "default": key == "z",
+        }
+        for key in ("z", "a")
+    ]
+    game["rule_docs"].append({**game["rule_docs"][0], "id": "first", "priority": 1})
+    chunks = faq_record["chunks"]
+    base = chunks["faq.answer"]
+    mixed = json.loads((FIXTURES / "mixed-paragraphs.v1.json").read_bytes())["items"][0]
+    body = mixed["body_markdown"]
+    base.update(content="Q: 问题\n\nA: " + body, ruleset_ids=["a", "z"])
+    chunks["other"] = {**base, "id": "other", "content_type": "ruling"}
+    chunks["first"] = {**base, "id": "z", "doc": "first", "content": "正文"}
+    chunks["last"] = {**base, "id": "faq.zz"}
+    ref = base["evidence_refs"][0]
+    game["sources"].append({**game["sources"][0], "id": "a"})
+    base["evidence_refs"] = [
+        ref,
+        {**ref, "source_id": "a"},
+        {**ref, "permalink": "https://example.org"},
+    ]
+    plan = build_plan(tmp_path, faq_record)
+    raw = generated(plan)
+    assert all(token not in raw for token in (b"quote", b"private excerpt", b"raw/", b'"file"'))
+    items = json.loads(raw)["items"]
+    assert [r["id"] for r in items] == ["z", "faq.answer", "faq.zz"]
+    assert items[0]["question"] == "Fallback" and items[0]["body_markdown"] == "正文"
+    assert items[1]["question"] == "问题" and items[1]["body_markdown"] == body
+    assert items[1]["ruleset_ids"] == ["z", "a"] and items[1]["ruleset_labels"] == ["Z", "A"]
+    assert [s["source_id"] for s in items[1]["sources"]] == ["a", "web"]
+    assert [r["source_reference"] for r in plan.rows[m.derivations.name]] == [
+        f"{GAME}:rule:faq",
+        f"{GAME}:rule:first",
+    ]
+    assert all(r["visibility"] == "public" for r in plan.rows[m.resources.name])
+    assert len(plan.rows[m.rule_chunks.name]) == 4
+    assert not any(r["ai_enabled"] for r in plan.rows[m.rule_chunks.name])
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "http://example.org",
+        "https://x:y@example.org",
+        "https://@example.org",
+        "https://example.org\t/a",
+        "https:///empty",
+        "https://example.org:99999",
+    ],
+)
+def test_bad_permalink_aborts_import(tmp_path, faq_record, monkeypatch, bad):
+    faq_record["chunks"]["faq.answer"]["evidence_refs"][0]["permalink"] = bad
+    monkeypatch.setattr(v2, "_compile", lambda *_: faq_record)
+    plan = plan_library(tmp_path)
+    assert plan.errors[0]["code"] == "invalid_faq_url"
+    with pytest.raises(ValueError, match="library_plan_not_ready"):
+        import_library(None, plan, tmp_path)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "raw/file.html",
+        "file://local",
+        "javascript:alert(1)",
+        "```evidence\nsecret",
+        "~~~evidence\nsecret\n~~~",
+    ],
+)
+def test_unsafe_body(tmp_path, faq_record, bad):
+    row = faq_record["chunks"]["faq.answer"]
+    row["content"] = bad
+    with pytest.raises(ValueError, match="unsafe_faq_content"):
+        build_plan(tmp_path, faq_record)
+
+
+def test_duplicate_chunk_id(tmp_path, faq_record):
+    faq_record["chunks"]["alias"] = deepcopy(faq_record["chunks"]["faq.answer"])
+    with pytest.raises(ValueError, match="invalid_faq_document"):
+        build_plan(tmp_path, faq_record)
+
+
+def test_four_import_paths(tmp_path, faq_record, monkeypatch):
+    root = tmp_path / "source"
+    bundle = tmp_path / "bundle"
+    root.mkdir()
+    (tmp_path / "games").rename(root / "games")
+    faq_record["chunks"]["z"] = {**faq_record["chunks"]["faq.answer"], "id": "z"}
+    monkeypatch.setattr(v2, "_compile", lambda *_: faq_record)
+    first = generated(plan_library(root))
+    assert generated(plan_library(root)) == first
+    v2.compile_v2_bundle(root, bundle)
+    monkeypatch.setattr(v2, "_compile", lambda *_: pytest.fail("compiler called on bundle"))
+    assert generated(plan_library(bundle)) == first
+    faq_record["chunks"] = dict(reversed(faq_record["chunks"].items()))
+    assert generated(build_plan(root, faq_record)) == first
+
+
+def test_real_reader_bundle(db, catalog, tmp_path):
+    if not os.environ.get("BOARD_L2_LIBRARY"):
+        pytest.skip("Set BOARD_L2_LIBRARY to verify the real FAQ corpus")
+    source = Path(os.environ["BOARD_L2_LIBRARY"])
+    if not (source / "games" / GAME).is_dir():
+        pytest.skip("Local corpus has no Exploding Kittens")
+    direct = plan_library(source, [GAME])
+    raw = generated(direct)
+    expected = json.dumps(
+        json.loads(PAYLOAD), sort_keys=True, ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
+    assert raw == expected
+    assert generated(plan_library(source, [GAME])) == raw
+    bundle = tmp_path / "bundle"
+    v2.compile_v2_bundle(source, bundle, selected=[GAME])
+    precompiled = plan_library(bundle)
+    assert generated(precompiled) == raw
+    record = json.loads((bundle / "bundle.json").read_bytes())["games"][GAME]["record"]
+    record["chunks"] = dict(reversed(record["chunks"].items()))
+    assert generated(build_plan(bundle, record)) == raw
+    store = tmp_path / "store"
+    store.mkdir()
+    draft = import_library(db.migrator, precompiled, store)
+    publish_library(db.migrator, draft["batch_id"], store)
+    with catalog(store) as client:
+        edition = client.get(f"{BASE}/editions/{GAME}").json()["edition"]
+        resources = {r["id"]: r for r in edition["resources"]}
+        key = f"{GAME}:rule:official-faq-unknown"
+        assert resources[KEY]["derived_from"] == [key]
+        assert client.get(resources[key]["content_url"]).status_code == 200
+        assert client.get(resources[KEY]["content_url"]).content == raw

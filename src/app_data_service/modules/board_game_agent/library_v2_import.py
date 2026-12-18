@@ -17,8 +17,10 @@ from .catalog_import import (
     _resource,
     digest_file,
     identifier,
+    register_generated_faq_resource,
     safe_path,
 )
+from .generated_faq import compile_reader_faq
 
 BUNDLE_FILE = "bundle.json"
 BUNDLE_FORMAT = "board_library_v2_precompiled"
@@ -333,6 +335,14 @@ def _records(plan, record, prefix):
                 row["language"], row["language"]
             )
             bind(row, "faq", resource_id, locale)
+    # Reader permission is independent of the AI index. Keep legacy Markdown
+    # visible during the transition, including documents with mixed content.
+    compiled = compile_reader_faq(game, docs, record["chunks"].values(), sources)
+    if compiled is not None:
+        content, doc_ids = compiled
+        register_generated_faq_resource(
+            plan, key, content, language="zh-Hans", derived_from_doc_ids=doc_ids
+        )
     for row in game["rulesets"]:
         source = sources[row["source_id"]]
         plan.rows[m.rulesets.name].append(
