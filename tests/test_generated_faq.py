@@ -1,5 +1,6 @@
 """P0 fixtures and B1 publication through the real catalog and blob store."""
 
+import asyncio
 import hashlib
 import json
 import os
@@ -12,6 +13,7 @@ from test_board_catalog import catalog as catalog_fixture
 
 from app_data_service.modules.board_game_agent import catalog_models as m
 from app_data_service.modules.board_game_agent import library_v2_import as v2
+from app_data_service.modules.board_game_agent import rule_search as rs
 from app_data_service.modules.board_game_agent.catalog_import import (
     LibraryPlan,
     plan_library,
@@ -81,6 +83,40 @@ def register(plan, content=PAYLOAD):
     return register_generated_faq_resource(
         plan, GAME, content, language="zh-Hans", derived_from_doc_ids=["z", "a", "z"]
     )
+
+
+@pytest.mark.parametrize("inline", [True, False])
+def test_reader_citation_requires_published_item(db, tmp_path, inline):
+    plan, store = prepare(tmp_path)
+    # Bodies are shared across releases by digest. Give the file-only case
+    # distinct bytes so an earlier inline publication cannot supply its index.
+    payload = PAYLOAD if inline else PAYLOAD + b" "
+    if not inline:
+        plan.sql_file_max = 0
+    register(plan, payload)
+    digest = hashlib.sha256(payload).hexdigest()
+    assert plan.files[digest]["sql_inline"] is inline
+    draft = import_library(db.migrator, plan, store)
+    publish_library(db.migrator, draft["batch_id"], store)
+    revision = rs.pin_revision(db.runtime)
+    scope = {"edition_id": GAME, "publication_revision": revision}
+    item = json.loads(PAYLOAD)["items"][0]
+    source = item["sources"][0]
+    citation = {
+        "documentType": "faq",
+        "sourceType": "faq",
+        "sourceAuthority": "official",
+        "resourceId": KEY,
+        "fileSha256": digest,
+        "faqItemId": item["id"],
+        "publicationRevision": revision,
+        "sourceId": source["source_id"],
+        "permalink": source["permalink"],
+        "url": source["permalink"],
+    }
+    assert rs.revalidate_citations(db.runtime, scope, [citation]) is inline
+    for field, value in {"faqItemId": "missing", "sourceId": "wrong", "documentType": None}.items():
+        assert not rs.revalidate_citations(db.runtime, scope, [{**citation, field: value}])
 
 
 def test_generated_download_and_legacy_fallback(db, catalog, tmp_path):
@@ -444,7 +480,8 @@ def test_four_import_paths(tmp_path, faq_record, monkeypatch):
     assert generated(build_plan(root, faq_record)) == first
 
 
-def test_real_reader_bundle(db, catalog, tmp_path):
+@pytest.fixture
+def reader_bundle(db, tmp_path):
     if not os.environ.get("BOARD_L2_LIBRARY"):
         pytest.skip("Set BOARD_L2_LIBRARY to verify the real FAQ corpus")
     source = Path(os.environ["BOARD_L2_LIBRARY"])
@@ -468,6 +505,11 @@ def test_real_reader_bundle(db, catalog, tmp_path):
     store.mkdir()
     draft = import_library(db.migrator, precompiled, store)
     publish_library(db.migrator, draft["batch_id"], store)
+    return bundle, record, store, raw
+
+
+def test_real_reader_bundle(catalog, reader_bundle):
+    _, _, store, raw = reader_bundle
     with catalog(store) as client:
         edition = client.get(f"{BASE}/editions/{GAME}").json()["edition"]
         resources = {r["id"]: r for r in edition["resources"]}
@@ -475,3 +517,118 @@ def test_real_reader_bundle(db, catalog, tmp_path):
         assert resources[KEY]["derived_from"] == [key]
         assert client.get(resources[key]["content_url"]).status_code == 200
         assert client.get(resources[KEY]["content_url"]).content == raw
+
+
+def test_faq_citation_lifecycle(db, reader_bundle):
+    bundle, record, store, raw = reader_bundle
+    items = {item["id"]: item for item in json.loads(raw)["items"]}
+    options = rs.RuleQuery(edition_id=GAME)
+    result = rs.read_sections(db.runtime, options, list(items))
+    rev = result["revision"]
+    scope = {"edition_id": GAME, "publication_revision": rev}
+    citations = result["citations"]
+    assert {c["faqItemId"] for c in citations} == set(items)
+    for c in citations:
+        item = items[c["faqItemId"]]
+        source = item["sources"][0]
+        expected = {
+            "sourceType": "faq",
+            "documentType": "faq",
+            "sourceAuthority": "official",
+            "contentOrigin": "local_summary",
+            "sourceId": source["source_id"],
+            "resourceId": KEY,
+            "fileSha256": hashlib.sha256(raw).hexdigest(),
+            "publicationRevision": rev,
+            "title": source["title"],
+            "section": item["section_path"],
+            "editionScope": "unknown",
+            "language": "zh-Hans",
+            "permalink": source["permalink"],
+            "url": source["permalink"],
+            "retrievedAt": source["retrieved_at"],
+        }
+        assert expected.items() <= c.items()
+    matches = rs.search(db.runtime, options, "被攻击后拆除")
+    assert any(c.get("faqItemId") == "faq.defuse-attack" for c in matches["citations"])
+    assert rs.revalidate_citations(db.runtime, scope, citations)
+    for field, value in {
+        "publicationRevision": rev + 1,
+        "fileSha256": "0" * 64,
+        "faqItemId": "missing",
+        "sourceId": "wrong",
+        "url": "https://invalid.test",
+        "resourceId": None,
+    }.items():
+        assert not rs.revalidate_citations(db.runtime, scope, [{**citations[0], field: value}])
+
+    def republish():
+        draft = import_library(db.migrator, build_plan(bundle, record), store)
+        publish_library(db.migrator, draft["batch_id"], store)
+
+    record["chunks"]["faq.defuse-attack"]["content"] += " 新版。"
+    republish()
+    latest = rs.read_sections(db.runtime, options, list(items))["citations"]
+    assert latest[0]["fileSha256"] != citations[0]["fileSha256"]
+    pinned = rs.RuleQuery(**scope)
+    assert rs.read_sections(db.runtime, pinned, list(items))["citations"] == citations
+    assert rs.revalidate_citations(db.runtime, scope, citations)
+    for doc in record["game"]["rule_docs"]:
+        if doc["id"] == "official-faq-unknown":
+            doc["publish_reader_doc"] = False
+    republish()
+    assert not rs.revalidate_citations(db.runtime, scope, citations)
+    fallback = rs.read_sections(db.runtime, pinned, list(items))["citations"]
+    assert fallback and all(c["permalink"] and "faqItemId" not in c for c in fallback)
+
+
+def test_faq_agent_replay(db, reader_bundle, monkeypatch):
+    from test_board_agent_http import PATH, body, endpoint, events, model_stream, resume
+
+    from app_data_service.modules.board_game_agent import agent_runtime
+
+    factory = agent_runtime.create_rule_tools
+    monkeypatch.setattr(
+        agent_runtime, "create_rule_tools", lambda _, client: factory(db.runtime, client)
+    )
+    calls = []
+    chosen = {}
+
+    def provider(request):
+        payload = json.loads(request.content)
+        calls.append(payload)
+        if len(calls) == 1:
+            return model_stream(
+                {"section_ids": ["faq.defuse-attack", "faq.defuse-draw"]}, tool="read_rule_sections"
+            )
+        if len(calls) == 2:
+            output = next(i for i in payload["input"] if i["type"] == "function_call_output")
+            refs = json.loads(output["output"])["data"]["citations"]
+            chosen.update(next(c for c in refs if c["faqItemId"] == "faq.defuse-draw"))
+            return model_stream({}, tool="open_rankings", call_id="nav_1")
+        if len(calls) == 3:
+            return model_stream(
+                {"answer_status": "answered", "used_evidence_ids": [chosen["evidenceId"]]},
+                tool="finalize_rule_evidence",
+                call_id="call_2",
+            )
+        return model_stream(["confirmed answer"])
+
+    async def scenario():
+        async with endpoint(monkeypatch, provider) as (client, _):
+            command = body("rules", navigation=True)
+            command["options"] = {"edition_id": GAME, "answer_mode": "official_only"}
+            first = events(await client.post(PATH, json=command))
+            assert first[-1]["type"] == "RUN_FINISHED", first
+            paused = (await client.get(PATH + "/thread")).json()
+            assert paused["state"] == "waiting", paused
+            command = resume("resume", paused["interrupt"]["id"])
+            for _ in range(2):
+                stream = events(await client.post(PATH, json=command))
+                assert stream[-1]["type"] == "RUN_FINISHED", stream
+                status = (await client.get(PATH + "/thread")).json()
+                assert status["citations"] == [chosen]
+                assert chosen["documentType"] == "faq" and chosen["resourceId"] == KEY
+                assert len(calls) == 4
+
+    asyncio.run(scenario())

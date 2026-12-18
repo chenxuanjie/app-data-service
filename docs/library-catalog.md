@@ -40,7 +40,9 @@
 
 v2 导入器在原规则文档注册完成后聚合合格切片，调用 `register_generated_faq_resource(plan, edition_id, content_bytes, language="zh-Hans", derived_from_doc_ids=...)`。传入 UTF-8 JSON 字节和原规则文档的短 ID。注册器校验 v1 文档、所属游戏、1 MiB 上限及公开来源，生成 `<edition_id>:derived:faq`。该资源的路径为 `generated/faq.json`，类型为 `faq`，来源为 `compiled`，禁用 AI 索引。外部清单中的同名文件仍按归档策略处理。
 
-`derived_from` 按完整规则资源 ID 去重并排序。简中 FAQ 绑定的第 0 位留给派生资源，已有绑定顺次后移，旧 Markdown 保持可读。派生内容按摘要参与导入和发布，复用原子落盘、SQL 小文件存储及版本下载流程，不写回源目录。前后端对照样例位于 `tests/fixtures/faq/`。AI 引用定位在 B3 接入。
+`derived_from` 按完整规则资源 ID 去重并排序。简中 FAQ 绑定的第 0 位留给派生资源，已有绑定顺次后移，旧 Markdown 保持可读。派生内容按摘要参与导入和发布，复用原子落盘、SQL 小文件存储及版本下载流程，不写回源目录。前后端对照样例位于 `tests/fixtures/faq/`。
+
+规则检索仍按原有 AI 权限选取证据。命中官方基础版 FAQ 时，服务端按锁定的发布版本核对派生 JSON 中的条目和来源，为引用补充 `documentType=faq`、`faqItemId`、`resourceId`、`fileSha256` 和 `publicationRevision`，并保留官方网页链接。确认引用时再次核对条目、摘要和当前资源可用性。新版替换文件后仍可定位旧版，撤回公开资源后拒绝确认旧定位。若导入时 SQL 内联上限低于 FAQ 文件大小且数据库没有对应文件内容，检索保留原始引用，阅读器仍可下载 JSON。
 
 聚合要求原文档和切片同时满足公开、官方、基础版 FAQ 条件。文档须允许阅读、使用简体中文且为原文或本地整理，切片不得依赖扩展，关联来源须可用。阅读权限独立于 AI 索引权限。没有合格切片时不生成文件。混合文档保留原 Markdown。若发现重复条目 ID、残留证据围栏、非法溯源链接或不符合契约的正文，整批导入失败。
 
