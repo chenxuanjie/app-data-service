@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import catalog_models as m
+from .generated_faq import FAQ_PATH, MAX_FAQ_BYTES, validate_faq
 
 GAME_KEYS = {
     "id",
@@ -301,7 +302,14 @@ class LibraryPlan:
         if len(self.files) >= 10000:
             raise ValueError("library_file_budget")
         digest, size = digest_file(path)
-        self.files.setdefault(
+        self._register_blob(relative, digest, size)
+        self._paths[relative] = digest
+        return digest
+
+    def _register_blob(self, relative, digest, size, *, content_bytes=None):
+        if digest not in self.files and len(self.files) >= 10000:
+            raise ValueError("library_file_budget")
+        record = self.files.setdefault(
             digest,
             {
                 "sha256": digest,
@@ -311,8 +319,113 @@ class LibraryPlan:
                 "sql_inline": size <= self.sql_file_max,
             },
         )
-        self._paths[relative] = digest
+        if content_bytes is not None:
+            record["content_bytes"] = content_bytes
+
+    def add_generated_file(self, relative, content_bytes):
+        """Register immutable output without adding it to the source inventory."""
+        if not isinstance(content_bytes, bytes) or not 0 < len(content_bytes) <= MAX_FILE:
+            raise ValueError("file_size_out_of_range")
+        digest = hashlib.sha256(content_bytes).hexdigest()
+        self._register_blob(relative, digest, len(content_bytes), content_bytes=content_bytes)
         return digest
+
+
+def register_generated_faq_resource(
+    plan, edition_id, content_bytes, *, language, derived_from_doc_ids
+):
+    """The only public JSON producer. Never dispatch here based on manifest fields."""
+    key = identifier(f"{identifier(edition_id)}:derived:faq")
+    edition = next((r for r in plan.rows[m.editions.name] if r["id"] == edition_id), None)
+    if edition is None or language != "zh-Hans":
+        raise ValueError("invalid_faq_edition_or_language")
+    if not isinstance(content_bytes, bytes) or not 0 < len(content_bytes) <= MAX_FAQ_BYTES:
+        raise ValueError("invalid_faq_size")
+    try:
+        payload = json.loads(content_bytes.decode("utf-8"), object_pairs_hook=_json_object)
+    except (ValueError, RecursionError):
+        raise ValueError("invalid_faq_json") from None
+    validate_faq(payload, edition_id, edition["slug"])
+    resources = plan.rows[m.resources.name]
+    if len(resources) >= 10000:
+        raise ValueError("library_resource_budget")
+    if any(
+        r["id"] == key or (r["edition_id"] == edition_id and r["path"] == FAQ_PATH)
+        for r in resources
+    ):
+        raise ValueError("generated_faq_collision")
+    refs = sorted(
+        {identifier(f"{edition_id}:rule:{identifier(doc)}") for doc in derived_from_doc_ids}
+    )
+    public_docs = {
+        r["id"]
+        for r in resources
+        if r["edition_id"] == edition_id
+        and r["visibility"] == "public"
+        and r["enabled"]
+        and r["status"] == "available"
+        and r["file_sha256"]
+        and not r.get("expansion_id")
+        and r["document_type"] == "faq"
+        and r["language"] == language
+        and r["source_class"] == "official"
+        and r["origin"] in ("original", "local_summary")
+    }
+    if not refs or not public_docs.issuperset(refs):
+        raise ValueError("invalid_faq_derivation")
+    digest = plan.add_generated_file(f"games/{edition_id}/{FAQ_PATH}", content_bytes)
+    resources.append(
+        {
+            "id": key,
+            "edition_id": edition_id,
+            "path": FAQ_PATH,
+            "document_type": "faq",
+            "origin": "compiled",
+            "visibility": "public",
+            "source_class": "official",
+            "language": language,
+            "edition_code": "unknown",
+            "status": "available",
+            "enabled": True,
+            "ai_enabled": False,
+            "expansion_id": None,
+            "priority": 0,
+            "review_status": "unreviewed",
+            "observed_file": "present",
+            "file_sha256": digest,
+            "legacy_document_type": None,
+            "source_url": None,
+            "notes": None,
+            "image_role": None,
+            "variant": None,
+            "width": None,
+            "height": None,
+        }
+    )
+    for position, ref in enumerate(refs):
+        plan.rows[m.derivations.name].append(
+            {
+                "resource_id": key,
+                "position": position,
+                "source_reference": ref,
+                "resolved_source_id": ref,
+            }
+        )
+    bindings = plan.rows[m.bindings.name]
+    for row in bindings:
+        if (row["edition_id"], row["kind"], row["locale"]) == (edition_id, "faq", "zhHans"):
+            row["position"] += 1
+    bindings.append(
+        {
+            "edition_id": edition_id,
+            "kind": "faq",
+            "locale": "zhHans",
+            "position": 0,
+            "path": FAQ_PATH,
+            "resource_id": key,
+        }
+    )
+    return key
 
 
 def plan_library(source, selected=None, *, sql_file_max=DEFAULT_SQL_FILE_MAX, compiler=None):

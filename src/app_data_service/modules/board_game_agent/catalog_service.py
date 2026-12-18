@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import io
 import json
 import os
 from contextlib import contextmanager
@@ -61,11 +62,15 @@ def _copy_files(plan, root):
             if digest_file(destination) != (record["sha256"], record["size"]):
                 raise ValueError("existing_blob_integrity_failure")
             continue
-        source = safe_path(plan.source, record["source_path"])
         staged = destination.with_name(destination.name + "." + uuid4().hex + ".staging")
         try:
             digest, size = hashlib.sha256(), 0
-            with source.open("rb") as incoming, staged.open("xb") as outgoing:
+            source = (
+                io.BytesIO(record["content_bytes"])
+                if "content_bytes" in record
+                else safe_path(plan.source, record["source_path"]).open("rb")
+            )
+            with source as incoming, staged.open("xb") as outgoing:
                 while chunk := incoming.read(1024 * 1024):
                     size += len(chunk)
                     if size > MAX_FILE:

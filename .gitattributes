@@ -1,1 +1,2 @@
 deploy/synology/*.sh text eol=lf
+tests/fixtures/faq/*.json -text
