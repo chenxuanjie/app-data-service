@@ -111,6 +111,7 @@ def _summaries(c, rows, locale):
                         "recommended_player",
                     )
                 },
+                **m.play_details(row),
                 "display": {
                     k: selected.get(k, "")
                     for k in ("locale", "title", "subtitle", "edition_label", "summary")

@@ -545,6 +545,7 @@ def _game(plan, entry):
             "external_score_text": text(game.get("score", "")),
             "supported_players": players,
             "recommended_player": integer(game.get("recommendedPlayer", 0)),
+            **m.play_details({"recommended_player": integer(game.get("recommendedPlayer", 0))}),
             "manifest_titles": titles,
         }
     )

@@ -91,10 +91,31 @@ editions = table(
     sa.Column("external_score_text", sa.Text, nullable=False),
     sa.Column("supported_players", ARRAY(sa.Integer), nullable=False),
     sa.Column("recommended_player", sa.Integer, nullable=False),
+    sa.Column("recommended_players", ARRAY(sa.Integer), nullable=False, server_default="{}"),
+    sa.Column("minimum_age", sa.SmallInteger),
+    sa.Column("portability", sa.Text),
+    sa.Column("table_space", sa.Text),
+    sa.Column("card_sizes", JSONB, nullable=False, server_default="[]"),
+    sa.Column("components", JSONB, nullable=False, server_default="[]"),
     sa.Column("manifest_titles", JSONB, nullable=False),
     sa.ForeignKeyConstraint(["batch_id", "game_id"], [games.c.batch_id, games.c.id]),
     sa.UniqueConstraint("batch_id", "slug"),
 )
+
+
+def play_details(row):
+    # Old batches predate multi-player recommendations. Never rewrite an immutable batch.
+    single = row.get("recommended_player", 0)
+    players = row.get("recommended_players") or ([single] if single > 0 else [])
+    return {
+        "recommended_players": players,
+        "minimum_age": row.get("minimum_age"),
+        "portability": row.get("portability"),
+        "table_space": row.get("table_space"),
+        "card_sizes": row.get("card_sizes", []),
+        "components": row.get("components", []),
+    }
+
 
 TEXT_FIELDS = (
     "title",

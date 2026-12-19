@@ -219,6 +219,7 @@ def _display(plan, game):
             "external_score_text": display["score"],
             "supported_players": display["supported_players"],
             "recommended_player": display["recommended_player"],
+            **m.play_details(display),
             "manifest_titles": game["titles"],
         }
     )
