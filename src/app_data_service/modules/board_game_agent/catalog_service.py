@@ -485,7 +485,9 @@ def detail(c, revision, row, locale):
             for r in relations
             if r["resource_id"] == resource["id"]
             and (
-                not r["source_reference"].startswith(resource["edition_id"] + ":source:")
+                not r["source_reference"].startswith(
+                    (resource["edition_id"] + ":source:", resource["edition_id"] + ":rule:")
+                )
                 or r["resolved_source_id"] in visible
             )
         ]

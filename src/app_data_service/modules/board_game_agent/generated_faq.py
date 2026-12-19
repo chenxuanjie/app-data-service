@@ -6,211 +6,402 @@ from datetime import date
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
+from markdown_it import MarkdownIt
+from pydantic import BaseModel, ConfigDict, Field
 
 FAQ_PATH = "generated/faq.json"
 MAX_FAQ_BYTES = 1024 * 1024
-Text = Annotated[str, StringConstraints(pattern=r"\S")]
 
 
-class _Record(BaseModel):
-    model_config = ConfigDict(strict=True, extra="forbid")
+Text = Annotated[str, Field(min_length=1, max_length=1048576, pattern=r"\S")]
+Id = Annotated[str, Field(max_length=128, pattern="^[a-z0-9][a-z0-9.-]*$")]
+Authority = Literal["official", "designer_ruling", "community"]
+Role = Literal["support", "designer", "publisher", "community"]
 
 
-class _Source(_Record):
-    source_id: Text
+class Record(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class Source(Record):
+    source_id: Id
     title: Text
+    authority: Authority
+    author_role: Role
     permalink: Text
-    authority: Literal["official"]
-    retrieved_at: str = ""
+    retrieved_at: Text
+    author: Text | None = None
+    post_id: Text | None = None
+    posted_at: Text | None = None
+    question_url: Text | None = None
 
 
-class _Item(_Record):
-    id: Text
-    order: int
-    section_path: str = ""
+class Picture(Record):
+    id: Id
+    resource_id: Text
+    width: int = Field(gt=0)
+    height: int = Field(gt=0)
+    alt: Text
+    file_sha256: str = Field(pattern="^[0-9a-f]{64}$")
+
+
+class Item(Record):
+    id: Id
+    order: int = Field(gt=0)
     question: Text
     body_markdown: Text
-    authority: Literal["official"]
-    content_origin: Literal["original", "local_summary"]
-    ruleset_ids: list[Text]
-    ruleset_labels: list[Text]
-    sources: list[_Source]
+    authority: Authority
+    author_role: Role
+    content_origin: Literal["original", "local_translation", "local_summary"]
+    content_processing: Literal["faithful", "ai_edited", "ai_summary", "ai_synthesis"]
+    disputed: bool
+    ruleset_ids: list[Text] = Field(min_length=1)
+    ruleset_labels: list[Text] = Field(min_length=1)
+    sources: list[Source] = Field(min_length=1)
+    images: list[Picture]
 
 
-class _Document(_Record):
-    schema_version: int
-    game_id: Text
+class Document(Record):
+    schema_version: Literal[2]
+    game_id: Id
     game_slug: Text
     game_title: Text
-    game_subtitle: str = ""
     language: Literal["zh-Hans"]
-    item_count: int
-    items: list[_Item]
+    item_count: int = Field(gt=0)
+    items: list[Item] = Field(min_length=1)
 
 
-def _validate_source(source):
-    url = source.permalink
-    if re.search(r"[\s\x00-\x1f\x7f\\]", url):
-        raise ValueError("invalid_faq_url")
-    try:
-        parsed = urlsplit(url)
-        # Accessing port also rejects non-numeric and out-of-range ports.
-        _ = parsed.port
-    except ValueError:
-        raise ValueError("invalid_faq_url") from None
-    if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None:
-        raise ValueError("invalid_faq_url")
-    if "retrieved_at" in source.model_fields_set:
-        value = source.retrieved_at
-        if date.fromisoformat(value).isoformat() != value:
-            raise ValueError("invalid_faq_date")
+def require(ok, code):
+    if not ok:
+        raise ValueError(code)
+
+
+def check_url(value):
+    u = urlsplit(value)
+    require(
+        u.scheme == "https"
+        and u.hostname
+        and u.username is None
+        and u.port in (None, 443)
+        and not re.search(r"[\s\\\x00-\x1f]", value),
+        "url",
+    )
+    return u.hostname
+
+
+ORDER = ("official", "designer_ruling", "community")
+INLINE = {
+    "text",
+    "strong_open",
+    "strong_close",
+    "em_open",
+    "em_close",
+    "softbreak",
+    "hardbreak",
+    "code_inline",
+    "image",
+}
+BLOCKS = {"paragraph", "bullet_list", "ordered_list", "list_item", "blockquote"}
+
+
+def parse_body(text, game, public):
+    images, remove = {}, set()
+    lines = text.splitlines()
+    media = {m["id"]: m for m in game.get("media", [])}
+    require(
+        not re.search(
+            r"(?i)(?:raw/|javascript:|[a-z][\w+.-]*://|www\.|mailto:|data:image|^\s*\[[^\]]+\]:)",
+            text,
+            re.MULTILINE,
+        ),
+        "FAQ 正文禁止网址或引用定义",
+    )
+    for token in MarkdownIt("commonmark").parse(text):
+        if token.type != "inline":
+            require(token.type.rsplit("_", 1)[0] in BLOCKS, "FAQ 不支持此块语法")
+            continue
+        for child in token.children:
+            require(child.type in INLINE, "FAQ 正文禁止外链或 HTML")
+            if child.type != "image":
+                if child.type == "text":
+                    require(
+                        not re.search(r"!\[|faq-image:|\]\(", child.content),
+                        "错误图片或链接标记",
+                    )
+                continue
+            require(
+                len(token.children) == 1 and token.map[1] == token.map[0] + 1,
+                "FAQ 图片须单独成段",
+            )
+            match = re.fullmatch(
+                r"!\[([^\[\]]+)\]\(faq-image:([a-z0-9][a-z0-9.-]*)\)",
+                lines[token.map[0]],
+            )
+            require(
+                match and match[1].strip() and child.attrGet("src") == "faq-image:" + match[2],
+                "FAQ 图片只允许内部 ID 和非空图说",
+            )
+            key = match[2]
+            m = media.get(key)
+            require(
+                m and m["role"] == "faq_inline" and not m.get("expansion_id"),
+                f"FAQ 配图不存在或越界 {key}",
+            )
+            require(
+                not public or (m["visibility"] == "public" and m["publish_file"]),
+                f"FAQ 配图未获准公开 {key}",
+            )
+            require(key not in images or images[key]["alt"] == match[1], "同图图说不一致")
+            images[key] = {
+                "id": key,
+                "resource_id": f"{game['id']}:media:{key}",
+                "file_sha256": m["sha256"],
+                "width": m["width"],
+                "height": m["height"],
+                "alt": match[1],
+            }
+            remove.add(token.map[0])
+    rag = "\n".join(line for i, line in enumerate(lines) if i not in remove).strip()
+    require(rag and "faq-image:" not in rag, "FAQ 缺少可读答复或存在残留配图标记")
+    return list(images.values()), rag
+
+
+def source_row(ref, source):
+    require(
+        source["status"] == "available" and source["kind"] in ("faq", "ruling", "errata"),
+        "FAQ 必须来自可核实外部问答",
+    )
+    require(
+        ref["kind"] in ("web_page", "web_post") and ref["authority"] == source["authority"],
+        "FAQ 来源类型或身份不符",
+    )
+    require(ref.get("quote") and ref["quote"].strip(), "FAQ 必须提供原始答复摘录")
+    if source.get("source_url"):
+        require(check_url(ref["permalink"]) == check_url(source["source_url"]), "source host")
+        if ref["kind"] == "web_page":
+            require(
+                ref["permalink"].split("#")[0] == source["source_url"].split("#")[0], "source url"
+            )
+    authority = ref["authority"]
+    role = ref.get("author_role", "support" if authority == "official" else "community")
+    if role == "player":
+        role = "community"
+    require(
+        role
+        in {
+            "official": ("support", "publisher"),
+            "designer_ruling": ("designer", "publisher"),
+            "community": ("community",),
+        }[authority],
+        "FAQ 发言者身份不符",
+    )
+    row = {
+        "source_id": source["id"],
+        "title": ref.get("title") or ref.get("author") or source["id"],
+        "authority": authority,
+        "author_role": role,
+        "permalink": ref["permalink"],
+        "retrieved_at": str(source["retrieved_at"]),
+    }
+    if ref["kind"] == "web_post":
+        for field in ("author", "posted_at", "post_id"):
+            require(ref.get(field), f"论坛缺失 {field}")
+            row[field] = str(ref[field])
+        url = ref.get("question_url", source["source_url"])
+        check_url(url)
+        require(
+            urlsplit(url).hostname == urlsplit(row["permalink"]).hostname
+            and re.search(
+                r"(?<![\w-])" + re.escape(row["post_id"]) + r"(?![\w-])",
+                row["permalink"],
+            ),
+            "论坛提问与发言定位不符",
+        )
+        row["question_url"] = url
+    return row
 
 
 def validate_faq(payload, edition_id, slug):
     try:
-        doc = _Document.model_validate(payload)
-    except ValidationError:
-        # Avoid including rejected private fields or excerpts in import reports.
-        raise ValueError("invalid_faq_schema") from None
-    if (
-        doc.schema_version != 1
-        or doc.game_id != edition_id
-        or doc.game_slug != slug
-        or not doc.items
-        or len(doc.items) != doc.item_count
-        or len({item.id for item in doc.items}) != doc.item_count
-    ):
-        raise ValueError("invalid_faq_document")
-    for order, item in enumerate(doc.items, 1):
-        if (
-            item.order != order
-            or not item.ruleset_ids
-            or len(item.ruleset_labels) != len(item.ruleset_ids)
-        ):
-            raise ValueError("invalid_faq_item")
-        for source in item.sources:
-            _validate_source(source)
-    if re.search(r"(?:raw/|file://|javascript:|[`~]{3,}\s*evidence)", doc.model_dump_json(), re.I):
-        raise ValueError("unsafe_faq_content")
-
-
-_QUESTION = re.compile(r"^(?:\*\*问\*\*|Q)[：:][ \t]*")
-_ANSWER = re.compile(r"^(?:\*\*答\*\*|A)[：:][ \t]*")
-
-
-def _reader_text(chunk):
-    # The source compiler has already removed closed evidence blocks. A fence
-    # here is a broken compiler contract, not prose that can be displayed.
-    if not isinstance(chunk["content"], str):
-        raise ValueError("invalid_faq_content")
-    content = chunk["content"].strip("\r\n")
-    if re.search(r"[`~]{3,}\s*evidence", content, re.I):
-        raise ValueError("unsafe_faq_content")
-    line, _, rest = content.partition("\n")
-    if match := _QUESTION.match(line):
-        question = line[match.end() :].strip()
-        content = rest.lstrip("\r\n")
-    else:
-        question = chunk["title"]
-    return question, _ANSWER.sub("", content, count=1).strip("\r\n")
-
-
-def _eligible(doc, chunk, sources):
-    return (
-        doc["content_type"] == "faq"
-        and doc["source_authority"] == "official"
-        and doc["publish_reader_doc"] is True
-        and doc["visibility"] == "public"
-        and doc.get("expansion_id") is None
-        and doc["language"] == "zh-Hans"
-        and doc["content_origin"] in ("original", "local_summary")
-        and chunk["content_type"] == "faq"
-        and chunk["authority"] == "official"
-        and chunk["visibility"] == "public"
-        and chunk.get("expansion_id") is None
-        and not chunk.get("requires_expansion_ids")
-        and all(
-            sources[ref["source_id"]]["status"] == "available" for ref in chunk["evidence_refs"]
-        )
+        doc = Document.model_validate(payload)
+    except ValueError:
+        raise ValueError("invalid_faq_document") from None
+    require(
+        type(payload["schema_version"]) is int
+        and doc.game_id == edition_id
+        and doc.game_slug == slug
+        and doc.item_count == len(doc.items) == len({x.id for x in doc.items}),
+        "identity/count",
     )
+    pictures = {}
+    for i, x in enumerate(doc.items, 1):
+        require(
+            x.order == i
+            and len(set(x.ruleset_ids)) == len(x.ruleset_ids) == len(x.ruleset_labels)
+            and all(
+                (rid == "unknown") == (label == "未标印次")
+                for rid, label in zip(x.ruleset_ids, x.ruleset_labels, strict=True)
+            )
+            and ("unknown" not in x.ruleset_ids or x.ruleset_ids == ["unknown"]),
+            "scope/order",
+        )
+        weakest = max(x.sources, key=lambda s: ORDER.index(s.authority))
+        require(
+            (x.authority, x.author_role) == (weakest.authority, weakest.author_role)
+            and len({s.permalink for s in x.sources}) == len(x.sources),
+            "identity",
+        )
+        require(
+            x.content_origin != "local_summary" or x.content_processing != "faithful", "processing"
+        )
+        for source in x.sources:
+            host = check_url(source.permalink)
+            date.fromisoformat(source.retrieved_at)
+            require(
+                source.author_role
+                in {
+                    "official": ("support", "publisher"),
+                    "designer_ruling": ("designer", "publisher"),
+                    "community": ("community",),
+                }[source.authority],
+                "role",
+            )
+            if (
+                source.authority != "official"
+                or source.author
+                or source.post_id
+                or source.question_url
+                or source.posted_at
+            ):
+                require(
+                    source.author
+                    and source.post_id
+                    and source.posted_at
+                    and source.question_url
+                    and check_url(source.question_url) == host
+                    and re.search(
+                        r"(?<![\w-])" + re.escape(source.post_id) + r"(?![\w-])", source.permalink
+                    ),
+                    "post",
+                )
+                date.fromisoformat(source.posted_at)
+        media = []
+        for pic in x.images:
+            require(
+                pic.resource_id == f"{edition_id}:media:{pic.id}"
+                and pic.file_sha256 != "0" * 64
+                and pictures.setdefault(pic.id, (pic.file_sha256, pic.width, pic.height))
+                == (pic.file_sha256, pic.width, pic.height),
+                "media",
+            )
+            media.append(
+                dict(
+                    id=pic.id,
+                    role="faq_inline",
+                    sha256=pic.file_sha256,
+                    width=pic.width,
+                    height=pic.height,
+                )
+            )
+        require(
+            not parse_body(x.question, {}, False)[0]
+            and parse_body(x.body_markdown, dict(id=edition_id, media=media), False)[0]
+            == [pic.model_dump() for pic in x.images],
+            "body",
+        )
+    return doc
 
 
-def _reader_sources(chunk, sources):
-    # Only public web metadata may accompany a local summary. Neither the
-    # archived HTML nor the private evidence excerpt is a reader resource.
-    candidates = []
-    for ref in chunk["evidence_refs"]:
-        source = sources[ref["source_id"]]
-        if (
-            ref["kind"] not in ("web_page", "web_post")
-            or ref["authority"] != "official"
-            or source["authority"] != "official"
-        ):
-            continue
-        item = {
-            "source_id": ref["source_id"],
-            "title": ref["title"],
-            "permalink": ref["permalink"],
-            "authority": "official",
-        }
-        if "retrieved_at" in ref:
-            item["retrieved_at"] = ref["retrieved_at"]
-        candidates.append(item)
-    distinct = {}
-    for row in sorted(candidates, key=lambda r: (r["source_id"], r["permalink"])):
-        distinct.setdefault(row["permalink"], row)
-    return list(distinct.values())
-
-
-def compile_reader_faq(game, docs, chunks, sources):
-    """Return canonical reader bytes and contributing document IDs, or no resource."""
-    selected = []
+def compile_reader_faq(game, docs, chunks, sources, payload):
+    selected = {}
+    labels = {r["id"]: r["label"] for r in game["rulesets"]} | {"unknown": "未标印次"}
+    used = set()
     for chunk in chunks:
+        if chunk.get("reader") is not True:
+            continue
+        key = chunk["id"]
         doc = docs[chunk["doc"]]
-        if _eligible(doc, chunk, sources):
-            selected.append((doc, chunk))
-    if not selected:
-        return None
-    selected.sort(key=lambda pair: (pair[0].get("priority", 500), pair[0]["id"], pair[1]["id"]))
-    labels = {row["id"]: row["label"] for row in game["rulesets"]}
-    items = []
-    for order, (doc, chunk) in enumerate(selected, 1):
-        ids = chunk["ruleset_ids"]
-        if ids == ["unknown"]:
-            names = ["未标印次"]
-        else:
-            ordered = [key for key in labels if key in ids]
-            if len(ordered) != len(ids):
-                raise ValueError("invalid_faq_rulesets")
-            ids = ordered
-            names = [labels[key] for key in ids]
-        question, body = _reader_text(chunk)
-        items.append(
-            {
-                "id": chunk["id"],
-                "order": order,
-                "section_path": chunk["section_path"],
-                "question": question,
-                "body_markdown": body,
-                "authority": "official",
-                "content_origin": doc["content_origin"],
-                "ruleset_ids": ids,
-                "ruleset_labels": names,
-                "sources": _reader_sources(chunk, sources),
-            }
+        require(
+            doc["source_authority"] == chunk["authority"]
+            and doc["content_type"] in ("faq", "ruling")
+            and key not in selected
+            and doc["publish_reader_doc"]
+            and doc["visibility"] == chunk["visibility"] == "public"
+            and doc["language"] == "zh-Hans"
+            and not doc.get("expansion_id")
+            and not chunk["expansion_id"]
+            and not chunk["requires_expansion_ids"]
+            and chunk["content_type"] in ("faq", "ruling")
+            and set(chunk["ruleset_ids"]) <= set(doc["ruleset_ids"]),
+            "reader",
         )
-    payload = {
-        "schema_version": 1,
-        "game_id": game["id"],
-        "game_slug": game["slug"],
-        "game_title": game["titles"]["zhHans"],
-        "game_subtitle": game["titles"].get("en", ""),
-        "language": "zh-Hans",
-        "item_count": len(items),
-        "items": items,
-    }
-    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode(
-        "utf-8"
-    )
-    return raw, sorted({doc["id"] for doc, _ in selected})
+        selected[key] = chunk
+    if payload is not None:
+        reader = validate_faq(payload, game["id"], game["slug"])
+        require(
+            reader.game_title == game["titles"]["zhHans"]
+            and set(selected) == {x.id for x in reader.items},
+            "membership",
+        )
+        for x in reader.items:
+            row = selected[x.id]
+            doc = docs[row["doc"]]
+            refs = {}
+            for ref in row["evidence_refs"]:
+                sid = ref["source_id"]
+                require(
+                    sid in doc["derived_from"]
+                    and not sources[sid].get("expansion_id")
+                    and ref.get("file_sha256") == sources[sid].get("sha256"),
+                    "source",
+                )
+                expected = source_row(ref, sources[sid])
+                require(
+                    refs.setdefault(expected["permalink"], expected) == expected, "post conflict"
+                )
+            require(
+                list(refs.values()) == [s.model_dump(exclude_none=True) for s in x.sources]
+                and (not x.disputed and x.content_processing != "ai_synthesis" or len(refs) > 1),
+                "evidence",
+            )
+            images, rag = parse_body(x.body_markdown, game, True)
+            used.update(pic.id for pic in x.images)
+            require(
+                images == [pic.model_dump() for pic in x.images]
+                and row["content"] == f"**问**：{x.question}\n\n**答**：{rag}"
+                and x.authority == row["authority"]
+                and row["content_origin"] == doc["content_origin"]
+                and x.content_processing == row["content_processing"]
+                and x.disputed is row["disputed"]
+                and x.content_origin
+                == {"original_excerpt": "original"}.get(
+                    doc["content_origin"], doc["content_origin"]
+                )
+                and x.ruleset_ids == row["ruleset_ids"]
+                and x.ruleset_labels == [labels[r] for r in x.ruleset_ids],
+                "projection",
+            )
+    else:
+        require(not selected, "missing reader")
+    for media in game.get("media", []):
+        if media["role"] == "faq_inline" and media["publish_file"]:
+            require(
+                media.get("file")
+                and media["file"].startswith("media/faq/")
+                and media["file"].endswith((".webp", ".png")),
+                "image path",
+            )
+            original = sources[media["derived_from"]]
+            require(
+                media["id"] in used
+                and original.get("image_subject") == "faq_inline"
+                and original.get("allow_media_derivative") is True
+                and original["status"] == "available"
+                and not original.get("expansion_id"),
+                "unauthorized picture",
+            )
+    if selected:
+        return json.dumps(
+            payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode(), sorted({x["doc"] for x in selected.values()})
+    return None

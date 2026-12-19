@@ -20,7 +20,7 @@ from .catalog_import import (
     register_generated_faq_resource,
     safe_path,
 )
-from .generated_faq import compile_reader_faq
+from .generated_faq import ORDER, compile_reader_faq, source_row
 
 BUNDLE_FILE = "bundle.json"
 BUNDLE_FORMAT = "board_library_v2_precompiled"
@@ -300,6 +300,12 @@ def _records(plan, record, prefix):
             kind=row["kind"],
             publish=row["publish_file"],
         )
+        if (
+            row["kind"] == "faq"
+            and row["publish_file"]
+            and row["file"].lower().endswith((".md", ".markdown"))
+        ):
+            raise ValueError("invalid_faq_markdown_publication")
         if row["kind"] in ("rulebook", "faq") and row["publish_file"]:
             locale = {"zh-Hans": "zhHans", "zh-Hant": "zhHant"}.get(
                 row["language"], row["language"]
@@ -316,10 +322,10 @@ def _records(plan, record, prefix):
             publish=row["publish_file"],
             derived=[row["derived_from"]],
         )
-        if row["publish_file"]:
+        if row["publish_file"] and row["role"] != "faq_inline":
             bind(row, row["role"], resource_id)
     for row in docs.values():
-        doc_kind = "faq" if row["content_type"] == "faq" else "knowledge"
+        doc_kind = "faq" if row["content_type"] in ("faq", "ruling") else "knowledge"
         resource_id = _add_resource(
             plan,
             key,
@@ -327,17 +333,12 @@ def _records(plan, record, prefix):
             row,
             family="rule",
             kind=doc_kind,
-            publish=row["publish_reader_doc"],
+            publish=row["publish_reader_doc"] and doc_kind != "faq",
             derived=row["derived_from"],
         )
-        if doc_kind == "faq" and row["publish_reader_doc"] and row["visibility"] == "public":
-            locale = {"zh-Hans": "zhHans", "zh-Hant": "zhHant"}.get(
-                row["language"], row["language"]
-            )
-            bind(row, "faq", resource_id, locale)
-    # Reader permission is independent of the AI index. Keep legacy Markdown
-    # visible during the transition, including documents with mixed content.
-    compiled = compile_reader_faq(game, docs, record["chunks"].values(), sources)
+    compiled = compile_reader_faq(
+        game, docs, record["chunks"].values(), sources, record.get("reader_faq")
+    )
     if compiled is not None:
         content, doc_ids = compiled
         register_generated_faq_resource(
@@ -359,18 +360,61 @@ def _records(plan, record, prefix):
 
     def scope(row):
         doc = docs[row["doc"]]
+        qa = row.get("content_type") == "faq" or "reader" in row or "content_processing" in row
+        permitted = (
+            doc["ai_enabled"]
+            and doc["visibility"] == "public"
+            and row["ai_enabled"]
+            and row["visibility"] == "public"
+        )
+        if qa:
+            permitted = (
+                permitted
+                and row.get("content_processing") == "faithful"
+                and row.get("disputed") is False
+                and doc["content_origin"] != "local_summary"
+            )
+            if permitted and (
+                row["authority"] != doc["source_authority"]
+                or row["content_origin"] != doc["content_origin"]
+                or not row["evidence_refs"]
+                or max((r["authority"] for r in row["evidence_refs"]), key=ORDER.index)
+                != row["authority"]
+                or "faq-image:" in row["content"]
+            ):
+                raise ValueError("invalid_faq_scope")
+            for ref in row["evidence_refs"]:
+                if permitted:
+                    source_row(ref, sources[ref["source_id"]])
+                src = sources[ref["source_id"]]
+                if (
+                    ref["source_id"] not in doc["derived_from"]
+                    or ref["authority"] != src["authority"]
+                    or src["kind"] not in ("faq", "ruling", "errata")
+                ):
+                    raise ValueError("invalid_faq_evidence")
         refs = [
             approved
             for ref in row["evidence_refs"]
             if (
                 approved := _reference(
-                    ref, sources, key, allow_summary=doc["content_origin"] == "local_summary"
+                    ref,
+                    sources,
+                    key,
+                    allow_summary=doc["content_origin"] == "local_summary"
+                    or (
+                        qa
+                        and permitted
+                        and sources[ref["source_id"]]["visibility"] == "archive_only"
+                    ),
                 )
             )
             is not None
         ]
-        eligible = bool(refs and row["ai_enabled"] and row["visibility"] == "public")
-        if row["ai_enabled"] and row["visibility"] == "public" and not eligible:
+        if qa and permitted and len(refs) != len(row["evidence_refs"]):
+            raise ValueError("invalid_faq_evidence")
+        eligible = bool(refs and permitted)
+        if permitted and not eligible:
             raise ValueError("library_v2_public_rule_missing_eligible_evidence")
         return {
             "edition_id": key,

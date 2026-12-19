@@ -909,7 +909,7 @@ def test_rule_search_cite_emits_and_symmetrically_dedups_pdf_locators():
     ) == ["E02"]
 
 
-def test_library_v2_faq_rule_doc_publishes_as_faq_with_binding(tmp_path):
+def test_faq_markdown_stays_archived_even_with_reader_permission(tmp_path):
     import hashlib
 
     from app_data_service.modules.board_game_agent import (
@@ -1015,16 +1015,10 @@ def test_library_v2_faq_rule_doc_publishes_as_faq_with_binding(tmp_path):
     library_v2_import._records(plan_pub, make_record(publish_faq=True), "games/ek/")
     by_id = {row["id"]: row for row in plan_pub.rows[m.resources.name]}
     assert by_id["ek:rule:official-faq"]["document_type"] == "faq"
-    assert by_id["ek:rule:official-faq"]["visibility"] == "public"
+    assert by_id["ek:rule:official-faq"]["visibility"] == "archive"
     assert by_id["ek:rule:rules-en"]["document_type"] == "knowledge"
     assert by_id["ek:rule:rules-en"]["visibility"] == "archive"
-    assert any(
-        b["kind"] == "faq"
-        and b["locale"] == "zhHans"
-        and b["resource_id"] == "ek:rule:official-faq"
-        for b in plan_pub.rows[m.bindings.name]
-    )
-
+    assert not any(b["kind"] == "faq" for b in plan_pub.rows[m.bindings.name])
     plan_priv = catalog_import.LibraryPlan(tmp_path)
     library_v2_import._records(plan_priv, make_record(publish_faq=False), "games/ek/")
     by_id_priv = {row["id"]: row for row in plan_priv.rows[m.resources.name]}

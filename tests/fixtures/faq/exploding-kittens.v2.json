@@ -1,0 +1,38 @@
+{
+  "game_id": "exploding-kittens",
+  "game_slug": "exploding_kittens",
+  "game_title": "炸弹猫咪",
+  "item_count": 1,
+  "items": [
+    {
+      "author_role": "support",
+      "authority": "official",
+      "body_markdown": "拆除牌只会结束一个回合，你仍须进行剩下的额外回合。\n\n要避免额外的回合或抽牌，你需要打出自己的攻击牌（Attack）或全部跳过牌（Skip All）。",
+      "content_origin": "local_translation",
+      "content_processing": "faithful",
+      "disputed": false,
+      "id": "faq.defuse-attack",
+      "images": [],
+      "order": 1,
+      "question": "被攻击后我需要连续进行 2 个回合。如果在第一回合抽到爆炸猫牌并将其拆除，这会只结束 1 个回合，还是两个回合都结束？",
+      "ruleset_ids": [
+        "unknown"
+      ],
+      "ruleset_labels": [
+        "未标印次"
+      ],
+      "sources": [
+        {
+          "author_role": "support",
+          "authority": "official",
+          "permalink": "https://exploding-kittens.gorgias.help/en-US/defuse-cardattack-turns-9456353",
+          "retrieved_at": "2026-12-15",
+          "source_id": "faq-defuse-attack",
+          "title": "Defuse Card/Attack turns"
+        }
+      ]
+    }
+  ],
+  "language": "zh-Hans",
+  "schema_version": 2
+}

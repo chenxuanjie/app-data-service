@@ -29,7 +29,7 @@ FIXTURES = Path(__file__).parent / "fixtures" / "faq"
 GAME = "exploding-kittens"
 SLUG = "exploding_kittens"
 KEY = f"{GAME}:derived:faq"
-PAYLOAD = (FIXTURES / "exploding-kittens.v1.json").read_bytes()
+PAYLOAD = (FIXTURES / "exploding-kittens.v2.json").read_bytes()
 
 
 @pytest.fixture(name="catalog")
@@ -114,12 +114,12 @@ def test_reader_citation_requires_published_item(db, tmp_path, inline):
         "permalink": source["permalink"],
         "url": source["permalink"],
     }
-    assert rs.revalidate_citations(db.runtime, scope, [citation]) is inline
+    assert not rs.revalidate_citations(db.runtime, scope, [citation])  # no eligible chunk
     for field, value in {"faqItemId": "missing", "sourceId": "wrong", "documentType": None}.items():
         assert not rs.revalidate_citations(db.runtime, scope, [{**citation, field: value}])
 
 
-def test_generated_download_and_legacy_fallback(db, catalog, tmp_path):
+def test_generated_download_without_legacy_fallback(db, catalog, tmp_path):
     plan, store = prepare(tmp_path)
     initial = plan.source_hash
     assert register(plan) == KEY
@@ -137,8 +137,8 @@ def test_generated_download_and_legacy_fallback(db, catalog, tmp_path):
         faq = resources[KEY]
         assert faq["content_url"] == url
         assert faq["file_sha256"] == digest
-        assert faq["derived_from"] == [f"{GAME}:rule:a", f"{GAME}:rule:z"]
-        assert all(key in resources for key in faq["derived_from"])
+        assert faq["derived_from"] == []
+        assert f"{GAME}:rule:z" not in resources
         assert faq["visibility"] == "public" and not faq["ai_enabled"]
         assert faq["origin"] == "compiled" and faq["document_type"] == "faq"
         assert faq["path"] == "generated/faq.json" and faq["expansion_id"] is None
@@ -147,7 +147,7 @@ def test_generated_download_and_legacy_fallback(db, catalog, tmp_path):
             for b in edition["bindings"]
             if b["kind"] == "faq" and b["locale"] == "zhHans"
         }
-        assert bindings == {0: KEY, 1: f"{GAME}:rule:z", 2: f"{GAME}:rule:a"}
+        assert bindings == {0: KEY}
         reply = client.get(url)
         assert reply.status_code == 200 and reply.content == PAYLOAD
         assert reply.headers["content-type"] == "application/json"
@@ -203,12 +203,28 @@ def test_shared_fixture_gate(tmp_path, name):
             plan, game, raw, language="zh-Hans", derived_from_doc_ids=["doc"]
         )
 
-    if name.endswith(".v1"):
-        assert publish() == f"{game}:derived:faq"
+    with pytest.raises(ValueError):
+        publish()
+    assert not plan.files
+
+
+@pytest.mark.parametrize(
+    "path,value,outcome", json.loads((FIXTURES / "cases.v2.json").read_bytes())
+)
+def test_contract(path, value, outcome):
+    from app_data_service.modules.board_game_agent.generated_faq import validate_faq
+
+    sample = json.loads((FIXTURES / "fixture.v2.json").read_bytes())
+    target = sample
+    *keys, last = path.split("/")
+    for key in keys:
+        target = target[int(key) if key.isdigit() else key]
+    target[last] = value
+    if outcome == "ok":
+        validate_faq(sample, GAME, SLUG)
     else:
         with pytest.raises(ValueError):
-            publish()
-        assert not plan.files
+            validate_faq(sample, GAME, SLUG)
 
 
 @pytest.mark.parametrize(
@@ -260,7 +276,8 @@ def faq_record(tmp_path):
         "language": "zh-Hans",
         "visibility": "public",
         "publish_reader_doc": True,
-        "derived_from": [],
+        "derived_from": ["web"],
+        "ruleset_ids": ["unknown"],
         "content_origin": "local_summary",
     }
     ref = {
@@ -287,10 +304,32 @@ def faq_record(tmp_path):
         "title": "Fallback",
         "tags": [],
         "overrides_chunk_ids": [],
-        "content": "**问**: 问题\n\n**答**：回答",
+        "content": "**问**：问题\n\n**答**：回答",
         "evidence_refs": [ref],
+        "reader": True,
+        "content_processing": "ai_summary",
+        "disputed": False,
     }
+    payload = json.loads(PAYLOAD)
+    payload["items"][0].update(
+        id="faq.answer",
+        question="问题",
+        body_markdown="回答",
+        content_origin="local_summary",
+        content_processing="ai_summary",
+        sources=[
+            dict(
+                source_id="web",
+                authority="official",
+                author_role="support",
+                permalink=ref["permalink"],
+                title="Official",
+                retrieved_at="2026-01-01",
+            )
+        ],
+    )
     return {
+        "reader_faq": payload,
         "game": {
             "id": GAME,
             "slug": SLUG,
@@ -310,6 +349,7 @@ def faq_record(tmp_path):
             "sources": [
                 {
                     "id": "web",
+                    "retrieved_at": "2026-01-01",
                     "file": None,
                     "authority": "official",
                     "visibility": "archive_only",
@@ -353,7 +393,7 @@ def generated(plan):
         ("doc", "expansion_id", "a"),
         ("doc", "content_origin", "local_translation"),
         ("chunk", "content_type", "diff"),
-        ("chunk", "content_type", "ruling"),
+        ("chunk", "content_type", "strategy"),
         ("chunk", "authority", "designer_ruling"),
         ("chunk", "authority", "community"),
         ("chunk", "visibility", "archive_only"),
@@ -369,56 +409,32 @@ def test_reader_exclusions(tmp_path, faq_record, level, field, value):
         "source": faq_record["game"]["sources"][0],
     }[level]
     target[field] = value
-    plan = build_plan(tmp_path, faq_record)
-    assert all(r["id"] != KEY for r in plan.rows[m.resources.name])
-    assert len(plan.rows[m.rule_chunks.name]) == 1
+    with pytest.raises(ValueError):
+        build_plan(tmp_path, faq_record)
 
 
 def test_mixed_document_and_stable_order(tmp_path, faq_record):
-    game = faq_record["game"]
-    game["rulesets"] = [
-        {
-            "id": key,
-            "source_id": "web",
-            "label": key.upper(),
-            "aliases": [],
-            "language": "en",
-            "default": key == "z",
-        }
-        for key in ("z", "a")
-    ]
-    game["rule_docs"].append({**game["rule_docs"][0], "id": "first", "priority": 1})
+    doc = faq_record["game"]["rule_docs"][0]
+    doc.update(ai_enabled=True, content_origin="local_translation")
     chunks = faq_record["chunks"]
     base = chunks["faq.answer"]
-    mixed = json.loads((FIXTURES / "mixed-paragraphs.v1.json").read_bytes())["items"][0]
-    body = mixed["body_markdown"]
-    base.update(content="Q: 问题\n\nA: " + body, ruleset_ids=["a", "z"])
-    chunks["other"] = {**base, "id": "other", "content_type": "ruling"}
-    chunks["first"] = {**base, "id": "z", "doc": "first", "content": "正文"}
-    chunks["last"] = {**base, "id": "faq.zz"}
-    ref = base["evidence_refs"][0]
-    game["sources"].append({**game["sources"][0], "id": "a"})
-    base["evidence_refs"] = [
-        ref,
-        {**ref, "source_id": "a"},
-        {**ref, "permalink": "https://example.org"},
-    ]
+    base.update(ai_enabled=True, content_origin="local_translation")
+    chunks["second"] = {**base, "id": "second", "content_processing": "faithful"}
+    payload = faq_record["reader_faq"]
+    first = payload["items"][0]
+    first["content_origin"] = "local_translation"
+    payload["items"].append({**first, "id": "second", "order": 2, "content_processing": "faithful"})
+    payload["item_count"] = 2
     plan = build_plan(tmp_path, faq_record)
-    raw = generated(plan)
-    assert all(token not in raw for token in (b"quote", b"private excerpt", b"raw/", b'"file"'))
-    items = json.loads(raw)["items"]
-    assert [r["id"] for r in items] == ["z", "faq.answer", "faq.zz"]
-    assert items[0]["question"] == "Fallback" and items[0]["body_markdown"] == "正文"
-    assert items[1]["question"] == "问题" and items[1]["body_markdown"] == body
-    assert items[1]["ruleset_ids"] == ["z", "a"] and items[1]["ruleset_labels"] == ["Z", "A"]
-    assert [s["source_id"] for s in items[1]["sources"]] == ["a", "web"]
-    assert [r["source_reference"] for r in plan.rows[m.derivations.name]] == [
-        f"{GAME}:rule:faq",
-        f"{GAME}:rule:first",
-    ]
-    assert all(r["visibility"] == "public" for r in plan.rows[m.resources.name])
-    assert len(plan.rows[m.rule_chunks.name]) == 4
-    assert not any(r["ai_enabled"] for r in plan.rows[m.rule_chunks.name])
+    assert [row["ai_enabled"] for row in plan.rows[m.rule_chunks.name]] == [False, True]
+    original = generated(plan)
+    assert b"private excerpt" not in original and b"raw/" not in original
+    faq_record["chunks"] = dict(reversed(chunks.items()))
+    assert generated(build_plan(tmp_path, faq_record)) == original
+    doc["ai_enabled"] = False
+    assert not any(
+        row["ai_enabled"] for row in build_plan(tmp_path, faq_record).rows[m.rule_chunks.name]
+    )
 
 
 @pytest.mark.parametrize(
@@ -436,7 +452,7 @@ def test_bad_permalink_aborts_import(tmp_path, faq_record, monkeypatch, bad):
     faq_record["chunks"]["faq.answer"]["evidence_refs"][0]["permalink"] = bad
     monkeypatch.setattr(v2, "_compile", lambda *_: faq_record)
     plan = plan_library(tmp_path)
-    assert plan.errors[0]["code"] == "invalid_faq_url"
+    assert plan.errors[0]["code"] == "evidence"
     with pytest.raises(ValueError, match="library_plan_not_ready"):
         import_library(None, plan, tmp_path)
 
@@ -454,13 +470,13 @@ def test_bad_permalink_aborts_import(tmp_path, faq_record, monkeypatch, bad):
 def test_unsafe_body(tmp_path, faq_record, bad):
     row = faq_record["chunks"]["faq.answer"]
     row["content"] = bad
-    with pytest.raises(ValueError, match="unsafe_faq_content"):
+    with pytest.raises(ValueError, match="projection"):
         build_plan(tmp_path, faq_record)
 
 
 def test_duplicate_chunk_id(tmp_path, faq_record):
     faq_record["chunks"]["alias"] = deepcopy(faq_record["chunks"]["faq.answer"])
-    with pytest.raises(ValueError, match="invalid_faq_document"):
+    with pytest.raises(ValueError, match="reader"):
         build_plan(tmp_path, faq_record)
 
 
@@ -469,7 +485,7 @@ def test_four_import_paths(tmp_path, faq_record, monkeypatch):
     bundle = tmp_path / "bundle"
     root.mkdir()
     (tmp_path / "games").rename(root / "games")
-    faq_record["chunks"]["z"] = {**faq_record["chunks"]["faq.answer"], "id": "z"}
+    faq_record["chunks"]["z"] = {**faq_record["chunks"]["faq.answer"], "id": "z", "reader": False}
     monkeypatch.setattr(v2, "_compile", lambda *_: faq_record)
     first = generated(plan_library(root))
     assert generated(plan_library(root)) == first
@@ -514,8 +530,8 @@ def test_real_reader_bundle(catalog, reader_bundle):
         edition = client.get(f"{BASE}/editions/{GAME}").json()["edition"]
         resources = {r["id"]: r for r in edition["resources"]}
         key = f"{GAME}:rule:official-faq-unknown"
-        assert resources[KEY]["derived_from"] == [key]
-        assert client.get(resources[key]["content_url"]).status_code == 200
+        assert resources[KEY]["derived_from"] == []
+        assert key not in resources
         assert client.get(resources[KEY]["content_url"]).content == raw
 
 
@@ -535,13 +551,13 @@ def test_faq_citation_lifecycle(db, reader_bundle):
             "sourceType": "faq",
             "documentType": "faq",
             "sourceAuthority": "official",
-            "contentOrigin": "local_summary",
+            "contentOrigin": "local_translation",
             "sourceId": source["source_id"],
             "resourceId": KEY,
             "fileSha256": hashlib.sha256(raw).hexdigest(),
             "publicationRevision": rev,
             "title": source["title"],
-            "section": item["section_path"],
+            "section": record["chunks"][item["id"]]["section_path"],
             "editionScope": "unknown",
             "language": "zh-Hans",
             "permalink": source["permalink"],
@@ -567,6 +583,7 @@ def test_faq_citation_lifecycle(db, reader_bundle):
         publish_library(db.migrator, draft["batch_id"], store)
 
     record["chunks"]["faq.defuse-attack"]["content"] += " 新版。"
+    record["reader_faq"]["items"][0]["body_markdown"] += " 新版。"
     republish()
     latest = rs.read_sections(db.runtime, options, list(items))["citations"]
     assert latest[0]["fileSha256"] != citations[0]["fileSha256"]
@@ -576,6 +593,8 @@ def test_faq_citation_lifecycle(db, reader_bundle):
     for doc in record["game"]["rule_docs"]:
         if doc["id"] == "official-faq-unknown":
             doc["publish_reader_doc"] = False
+    record["reader_faq"] = None
+    record["chunks"]["faq.defuse-attack"]["reader"] = False
     republish()
     assert not rs.revalidate_citations(db.runtime, scope, citations)
     fallback = rs.read_sections(db.runtime, pinned, list(items))["citations"]
@@ -604,7 +623,7 @@ def test_faq_agent_replay(db, reader_bundle, monkeypatch):
         if len(calls) == 2:
             output = next(i for i in payload["input"] if i["type"] == "function_call_output")
             refs = json.loads(output["output"])["data"]["citations"]
-            chosen.update(next(c for c in refs if c["faqItemId"] == "faq.defuse-draw"))
+            chosen.update(next(c for c in refs if c.get("faqItemId") == "faq.defuse-attack"))
             return model_stream({}, tool="open_rankings", call_id="nav_1")
         if len(calls) == 3:
             return model_stream(
@@ -632,3 +651,122 @@ def test_faq_agent_replay(db, reader_bundle, monkeypatch):
                 assert len(calls) == 4
 
     asyncio.run(scenario())
+
+
+def test_illustrated_reader_and_ruling_permissions(db, catalog, reader_bundle):
+    bundle, record, store, _ = reader_bundle
+    from app_data_service.modules.board_game_agent.generated_faq import source_row
+
+    game = record["game"]
+    sources = {r["id"]: r for r in game["sources"]}
+    picture = next(x for x in game["media"] if x["role"] == "faq_inline")
+    picture.update(visibility="public", publish_file=True)
+    payload = record["reader_faq"]
+    example = json.loads((FIXTURES / "fixture.v2.json").read_bytes())
+    for x in example["items"]:
+        row = record["chunks"][x["id"]]
+        doc = next(d for d in game["rule_docs"] if d["id"] == row["doc"])
+        row.update(reader=True, visibility="public")
+        doc.update(publish_reader_doc=True, visibility="public")
+        question, body = row["content"].removeprefix("**问**：").split("\n\n**答**：")
+        ref = row["evidence_refs"][0]
+        if x["images"]:
+            body += "\n\n![拆除牌规则说明](faq-image:defuse-draw-01)"
+            x["images"][0]["file_sha256"] = picture["sha256"]
+        x.update(
+            order=len(payload["items"]) + 1,
+            question=question,
+            body_markdown=body,
+            sources=[source_row(ref, sources[ref["source_id"]])],
+        )
+        payload["items"].append(x)
+    payload["item_count"] = 3
+
+    def publish():
+        plan = build_plan(bundle, record)
+        assert not any(b["kind"] == "faq_inline" for b in plan.rows[m.bindings.name])
+        draft = import_library(db.migrator, plan, store)
+        publish_library(db.migrator, draft["batch_id"], store)
+        return rs.pin_revision(db.runtime)
+
+    revision = publish()
+    key = "faq.community-57639"
+    opt = rs.RuleQuery(edition_id=GAME, answer_mode="library_all")
+    assert not rs.read_sections(db.runtime, opt, [key])["citations"]
+    url = (
+        f"{BASE}/resources/{GAME}:media:defuse-draw-01/content?"
+        f"publication_revision={revision}&version="
+    )
+    with catalog(store) as client:
+        image = client.get(url + picture["sha256"])
+        assert image.status_code == 200
+        assert hashlib.sha256(image.content).hexdigest() == picture["sha256"]
+        assert (
+            client.get(
+                url + picture["sha256"], headers={"If-None-Match": image.headers["etag"]}
+            ).status_code
+            == 304
+        )
+        assert client.get(url + "a" * 64).status_code == 404
+        assert (
+            client.get(f"{BASE}/resources/{GAME}:source:defuse-draw-01/content").status_code == 404
+        )
+        picture["publish_file"] = False
+        with pytest.raises(ValueError):
+            publish()
+        assert rs.pin_revision(db.runtime) == revision
+        assert client.get(url + picture["sha256"]).status_code == 200
+        record["chunks"]["faq.defuse-draw"]["reader"] = False
+        payload["items"].pop(1)
+        payload["item_count"] = 2
+        payload["items"][-1].update(
+            order=2, content_processing="faithful", content_origin="local_translation"
+        )
+        row.update(
+            ai_enabled=True, content_origin="local_translation", content_processing="faithful"
+        )
+        doc.update(ai_enabled=True, content_origin="local_translation")
+        rev = publish()
+        assert client.get(url + picture["sha256"]).status_code == 404
+    assert not rs.read_sections(db.runtime, rs.RuleQuery(edition_id=GAME), [key])["citations"]
+    for mode in ("library_all", "smart_supplement"):
+        result = rs.read_sections(
+            db.runtime, rs.RuleQuery(edition_id=GAME, answer_mode=mode), [key]
+        )
+        assert not result["web_matches"]
+        (citation,) = result["citations"]
+        assert citation["faqItemId"] == key and citation["sourceAuthority"] == "community"
+        scope = dict(edition_id=GAME, publication_revision=rev, answer_mode=mode)
+        assert rs.revalidate_citations(db.runtime, scope, [citation])
+        assert not rs.revalidate_citations(
+            db.runtime, {**scope, "answer_mode": "official_only"}, [citation]
+        )
+        assert not rs.revalidate_citations(
+            db.runtime, scope, [{**citation, "sourceAuthority": "official"}]
+        )
+    doc["ai_enabled"] = False
+    publish()
+    assert not rs.revalidate_citations(db.runtime, scope, [citation])
+    assert not rs.read_sections(db.runtime, opt, [key])["citations"]
+
+
+def test_exported_reader_schema():
+    from app_data_service.modules.board_game_agent.generated_faq import Document
+
+    assert Document.model_json_schema() == json.loads((FIXTURES / "faq.schema.json").read_bytes())
+
+
+def test_disputed_or_edited_cannot_override_ai(tmp_path, faq_record):
+    doc = faq_record["game"]["rule_docs"][0]
+    doc.update(ai_enabled=True, content_origin="local_translation")
+    row = faq_record["chunks"]["faq.answer"]
+    row.update(reader=False, ai_enabled=True, content_origin="local_translation")
+    faq_record["reader_faq"] = None
+    for process, disputed in [
+        ("ai_summary", False),
+        ("ai_synthesis", False),
+        ("ai_edited", False),
+        ("faithful", True),
+    ]:
+        row.update(content_processing=process, disputed=disputed)
+        assert not build_plan(tmp_path, faq_record).rows[m.rule_chunks.name][0]["ai_enabled"]
