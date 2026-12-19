@@ -316,6 +316,16 @@ def _context_matches(connection, statement, selected, limit):
     if not anchors:
         return selected, []
     explicit, related = [], []
+    # An unscoped FAQ can identify a card, but only the scoped rule can
+    # establish its effect for this printing. Keep both as separate hits.
+    questions = [
+        row["content"].partition("**答**")[0].casefold()
+        for row in selected[:5]
+        if row["content_type"] == "faq"
+        and row["source_authority"] == "official"
+        and row["ruleset_ids"] == ["unknown"]
+    ]
+    companions = []
     already = {row["chunk_id"] for row in anchors}
     for candidate in connection.execute(
         statement.where(
@@ -327,6 +337,15 @@ def _context_matches(connection, statement, selected, limit):
     ).mappings():
         name = re.split(r"[（(]", candidate["title"], maxsplit=1)[0].strip().casefold()
         tags = [tag.casefold() for tag in candidate["search_tags"] if len(tag) >= 4]
+        if (
+            questions
+            and candidate["content_type"] not in ("faq", "ruling")
+            and candidate["ruleset_ids"] != ["unknown"]
+            and not candidate["expansion_id"]
+            and len(name) >= 3
+            and any(name in q for q in questions)
+        ):
+            companions.append(candidate)
         for rank, anchor in enumerate(anchors):
             if not set(anchor["ruleset_ids"]).intersection(candidate["ruleset_ids"]):
                 continue
@@ -338,7 +357,7 @@ def _context_matches(connection, statement, selected, limit):
                 related.append(candidate)
                 break
     best = [row for _, row in sorted(explicit, key=lambda pair: pair[0])[:2]]
-    by_id = {row["chunk_id"]: row for row in (*anchors, *best, *selected)}
+    by_id = {row["chunk_id"]: row for row in (*anchors, *companions[:1], *best, *selected)}
     return list(by_id.values())[:limit], related[:8]
 
 
@@ -386,7 +405,6 @@ def _reader_faq(row):
         and row["path"] == FAQ_PATH
         and row["document_type"] == "faq"
         and row["origin"] == "compiled"
-        and row["source_class"] == "official"
         and row["expansion_id"] is None
         and row["visibility"] == "public"
         and row["enabled"]
@@ -417,13 +435,50 @@ def _faq_index(connection, edition, available):
     # A legacy or file-only publication has no verifiable SQL item index.
     if not pinned or not _reader_faq(pinned) or not pinned["items"]:
         return {}
+    current = available[key]
+    allowed = None
+    for batch in {current["batch_id"], edition["batch_id"]}:
+        table = m.rule_chunks
+        ids = set(
+            connection.scalars(
+                sa.select(table.c.chunk_id).where(
+                    table.c.batch_id == batch,
+                    table.c.edition_id == edition["id"],
+                    table.c.ai_enabled,
+                    table.c.enabled,
+                    table.c.visibility == "public",
+                    table.c.content_type.in_(("faq", "ruling")),
+                )
+            )
+        )
+        allowed = ids if allowed is None else allowed & ids
+    if current["file_sha256"] != pinned["file_sha256"]:
+        head = connection.scalar(
+            sa.select(files.c.json_body).where(files.c.sha256 == current["file_sha256"])
+        )
+        current_items = {x["id"]: x for x in (head or {}).get("items", [])}
+        allowed &= {
+            x["id"]
+            for x in pinned["items"]
+            if x["id"] in current_items
+            and all(
+                x.get(field) == current_items[x["id"]].get(field)
+                for field in ("authority", "ruleset_ids", "content_processing", "disputed")
+            )
+        }
     return {
-        item["id"]: {
+        x["id"]: {
             "resourceId": key,
             "fileSha256": pinned["file_sha256"],
-            "sources": {s["permalink"]: s["source_id"] for s in item["sources"]},
+            "authority": x["authority"],
+            "rulesets": x["ruleset_ids"],
+            "origin": x["content_origin"],
+            "sources": {s["permalink"]: (s["source_id"], s["authority"]) for s in x["sources"]},
         }
-        for item in pinned["items"]
+        for x in pinned["items"]
+        if x["id"] in allowed
+        and x.get("content_processing") == "faithful"
+        and x.get("disputed") is False
     }
 
 
@@ -453,9 +508,9 @@ def _attach_faq(citation, row, ref, faq_items):
     item = faq_items.get(row["chunk_id"])
     if (
         not item
-        or row["content_type"] != "faq"
-        or row["source_authority"] != "official"
-        or ref["authority"] != "official"
+        or row["content_type"] not in ("faq", "ruling")
+        or row["source_authority"] != item["authority"]
+        or row["ruleset_ids"] != item["rulesets"]
         or row["expansion_id"]
         or row["requires_expansion_ids"]
     ):
@@ -464,9 +519,13 @@ def _attach_faq(citation, row, ref, faq_items):
     if link:
         # The public summary can name the source even when its archive is private.
         source = item["sources"].get(link)
-        if not source or ref.get("source_id") not in (None, source):
+        if (
+            not source
+            or ref["authority"] != source[1]
+            or ref.get("source_id") not in (None, source[0])
+        ):
             return
-        citation["sourceId"] = source
+        citation["sourceId"] = source[0]
     elif item["sources"]:
         return
     else:
@@ -609,6 +668,20 @@ def _read(engine, options, *, query=None, section_ids=None, limit=5, toc=False):
         faq_items = None
         for group in groups:
             base = _chunks(edition, group, options)
+            if revision != current:
+                # A pinned answer may use the old wording only while the
+                # current publication still permits this evidence in this mode.
+                head = edition_row(connection, current, edition["id"])
+                live = m.rule_chunks.alias("live")
+                permitted = sa.select(live.c.chunk_id).where(*_filter(live, head, group))
+                if options.answer_mode == "official_only" or not options.include_community:
+                    permitted = permitted.where(live.c.source_authority == "official")
+                base = base.where(
+                    sa.or_(
+                        m.rule_chunks.c.content_type.not_in(("faq", "ruling")),
+                        m.rule_chunks.c.chunk_id.in_(permitted),
+                    )
+                )
             eligible_ids = set(connection.scalars(base.with_only_columns(m.rule_chunks.c.chunk_id)))
             if toc:
                 selected = list(
@@ -666,7 +739,9 @@ def _read(engine, options, *, query=None, section_ids=None, limit=5, toc=False):
                 _notes(connection, edition, group, options, [row["chunk_id"] for row in rows])
             )
             refs = [ref for row in (*rows, *notes) for ref in row["evidence_refs"]]
-            need_faq = faq_items is None and any(row["content_type"] == "faq" for row in rows)
+            need_faq = faq_items is None and any(
+                row["content_type"] in ("faq", "ruling") for row in rows
+            )
             if need_faq:
                 refs.append({"resource_id": f"{edition['id']}:derived:faq"})
             current_resources = _references(connection, current, edition, refs)
@@ -826,19 +901,33 @@ def revalidate_citations(engine, scope, citations):
             if _reader_faq(pinned[key]):
                 if faq_items is None:
                     faq_items = _faq_index(connection, edition, available)
-                if not _valid_faq(citation, faq_items, scope["publication_revision"]):
+                if not _valid_faq(citation, faq_items, scope):
                     return False
         return True
 
 
-def _valid_faq(citation, faq_items, revision):
+def _valid_faq(citation, faq_items, scope):
+    revision = scope["publication_revision"]
     item = faq_items.get(citation.get("faqItemId"))
     if (
         not item
         or citation.get("publicationRevision") != revision
         or citation.get("documentType") != "faq"
         or citation.get("sourceType") != "faq"
-        or citation.get("sourceAuthority") != "official"
+        or (
+            scope.get("answer_mode", "official_only") == "official_only"
+            and item["authority"] != "official"
+        )
+        or citation.get("contentOrigin") != item["origin"]
+        or citation.get("editionScope")
+        != ("unknown" if item["rulesets"] == ["unknown"] else "verified")
+        or (citation.get("rulesetId") or "unknown") not in item["rulesets"]
+        or (
+            scope.get("ruleset_id")
+            and citation.get("rulesetId")
+            and citation["rulesetId"] != scope["ruleset_id"]
+        )
+        or citation.get("expansionId")
     ):
         return False
     link = citation.get("permalink")
@@ -846,4 +935,7 @@ def _valid_faq(citation, faq_items, revision):
         return False
     if not item["sources"]:
         return not link
-    return link in item["sources"] and item["sources"][link] == citation.get("sourceId")
+    return link in item["sources"] and item["sources"][link] == (
+        citation.get("sourceId"),
+        citation.get("sourceAuthority"),
+    )

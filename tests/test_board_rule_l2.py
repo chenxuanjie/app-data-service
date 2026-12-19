@@ -13,7 +13,10 @@ from app_data_service.modules.board_game_agent import catalog_models as m
 from app_data_service.modules.board_game_agent import rule_search
 from app_data_service.modules.board_game_agent.catalog_import import plan_library
 from app_data_service.modules.board_game_agent.catalog_service import (
+    detail,
+    edition_row,
     import_library,
+    public_snapshot,
     publish_library,
 )
 
@@ -116,6 +119,12 @@ def test_local_corpus_l2(request, tmp_path):
     store.mkdir()
     archive = import_library(db.migrator, plan, store)
     published = publish_library(db.migrator, archive["batch_id"], store)
+    with public_snapshot(db.runtime) as (connection, revision):
+        for expected in plan.rows[m.editions.name]:
+            row = edition_row(connection, revision, expected["id"])
+            result = detail(connection, revision, row, "zhHans")["edition"]
+            for key, value in m.play_details(expected).items():
+                assert result[key] == value
     public_editions = {
         row["edition_id"]
         for row in plan.rows[m.rule_chunks.name]

@@ -357,22 +357,26 @@ def register_generated_faq_resource(
     refs = sorted(
         {identifier(f"{edition_id}:rule:{identifier(doc)}") for doc in derived_from_doc_ids}
     )
-    public_docs = {
-        r["id"]
+    docs = {
+        r["id"]: r
         for r in resources
         if r["edition_id"] == edition_id
-        and r["visibility"] == "public"
         and r["enabled"]
         and r["status"] == "available"
         and r["file_sha256"]
         and not r.get("expansion_id")
         and r["document_type"] == "faq"
         and r["language"] == language
-        and r["source_class"] == "official"
-        and r["origin"] in ("original", "local_summary")
+        and r["origin"] in ("original", "original_excerpt", "local_summary", "local_translation")
     }
-    if not refs or not public_docs.issuperset(refs):
+    if not refs or not docs.keys() >= set(refs):
         raise ValueError("invalid_faq_derivation")
+    for ref in refs:
+        docs[ref]["visibility"] = "archive"
+    plan.rows[m.bindings.name][:] = [
+        row for row in plan.rows[m.bindings.name] if row["resource_id"] not in refs
+    ]
+    authorities = {x["authority"] for x in payload["items"]}
     digest = plan.add_generated_file(f"games/{edition_id}/{FAQ_PATH}", content_bytes)
     resources.append(
         {
@@ -382,7 +386,7 @@ def register_generated_faq_resource(
             "document_type": "faq",
             "origin": "compiled",
             "visibility": "public",
-            "source_class": "official",
+            "source_class": next(iter(authorities)) if len(authorities) == 1 else "mixed",
             "language": language,
             "edition_code": "unknown",
             "status": "available",
@@ -541,6 +545,7 @@ def _game(plan, entry):
             "external_score_text": text(game.get("score", "")),
             "supported_players": players,
             "recommended_player": integer(game.get("recommendedPlayer", 0)),
+            **m.play_details({"recommended_player": integer(game.get("recommendedPlayer", 0))}),
             "manifest_titles": titles,
         }
     )

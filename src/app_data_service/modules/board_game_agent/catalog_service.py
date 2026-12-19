@@ -405,6 +405,7 @@ def detail(c, revision, row, locale):
         .mappings()
         .all()
     )
+    result.update(m.play_details(row))
     result["locales"] = {
         r["locale"]: {k: v for k, v in r.items() if k not in {"batch_id", "edition_id", "locale"}}
         for r in texts
@@ -485,7 +486,9 @@ def detail(c, revision, row, locale):
             for r in relations
             if r["resource_id"] == resource["id"]
             and (
-                not r["source_reference"].startswith(resource["edition_id"] + ":source:")
+                not r["source_reference"].startswith(
+                    (resource["edition_id"] + ":source:", resource["edition_id"] + ":rule:")
+                )
                 or r["resolved_source_id"] in visible
             )
         ]
