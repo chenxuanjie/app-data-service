@@ -717,6 +717,42 @@ def test_publish_library_retire_editions_guards(db, tmp_path):
         publish_library(db.migrator, draft_for_a["batch_id"], store, retire_editions=["old_b"])
 
 
+@pytest.mark.parametrize("kind", ["web_page", "web_post"])
+def test_archive_web_citation_keeps_identity_without_exposing_file(kind):
+    from app_data_service.modules.board_game_agent.library_v2_import import _reference
+
+    source = dict(
+        id="official-faq",
+        kind="faq",
+        status="available",
+        visibility="archive_only",
+        ai_enabled=False,
+        publish_file=False,
+        sha256="a" * 64,
+        file="raw/official-faq.html",
+    )
+    sources = {source["id"]: source}
+    ref = dict(
+        kind=kind,
+        source_id=source["id"],
+        authority="official",
+        permalink="https://example.org/faq",
+        quote="archived text",
+    )
+    assert _reference(ref, sources, "duel") is None
+    assert _reference(ref, sources, "duel", allow_summary=True) == {
+        "source_id": "official-faq",
+        "source_type": "faq",
+        "kind": kind,
+        "authority": "official",
+        "permalink": ref["permalink"],
+    }
+    for override in ({"permalink": "file:///raw/faq"}, {"kind": "pdf"}):
+        assert _reference(ref | override, sources, "duel", allow_summary=True) is None
+    source["status"] = "missing"
+    assert _reference(ref, sources, "duel", allow_summary=True) is None
+
+
 def test_v2_reference_validates_pdf_rects_and_anchor_text():
     from app_data_service.modules.board_game_agent.library_v2_import import _reference
 

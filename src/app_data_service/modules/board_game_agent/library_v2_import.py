@@ -149,8 +149,9 @@ def _reference(ref, sources, key, *, allow_summary=False):
         result["permalink"] = _web_url(ref.get("permalink"))
         if not result["permalink"]:
             return None
-    if public_ai:
-        result["source_id"] = source["id"]
+    # Every admitted reference has a citable identity. Only a published
+    # file may expose its resource handle, digest or PDF locators.
+    result["source_id"] = source["id"]
     if public_file:
         result["resource_id"] = f"{key}:source:{source['id']}"
         result["file_sha256"] = source["sha256"]
