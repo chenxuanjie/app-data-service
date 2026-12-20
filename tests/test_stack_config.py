@@ -167,6 +167,10 @@ def test_full_synology_stack_has_private_database_and_stable_identity(monkeypatc
         if name != "api":
             assert "ports" not in service
     api = config["services"]["api"]
+    assert api["mem_limit"] == "1g"
+    assert api["stop_signal"] == "SIGTERM"
+    assert api["stop_grace_period"] == "60s"
+    assert api["environment"]["UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN"] == "45"
     assert api["environment"]["APP_DATA_SYNC_ENDPOINT"].endswith("/powersync/")
     assert api["environment"]["APP_DATA_DSM_IDENTITY_ORIGIN"] == "https://old-nas.example.test:5001"
     assert api["extra_hosts"] == ["nas.example.test:192.168.1.55"]

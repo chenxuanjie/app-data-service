@@ -28,4 +28,5 @@ COPY --link pyproject.toml alembic.ini ./
 COPY --link migrations ./migrations
 USER 10001:10001
 EXPOSE 8000
+ENV UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN=45
 CMD ["app-data", "serve"]

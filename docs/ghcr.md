@@ -34,7 +34,8 @@ Dockerfile 固定 Python 3.14.2 基础镜像的 digest，并按运行依赖、�
    Package settings → Change visibility 为 Public。源码仓库公开不等于镜像包自动公开。
 3. 使用原 NAS 项目和实际私有 Compose，将 `api.image` 设为 `ghcr.io/chenxuanjie/app-data-service:nas`，
    并使用 `pull_policy: always` 拉取新镜像。
-4. 保留镜像与外部数据卷，移除 API 项目的旧容器后，在群晖构建、启动项目。
+4. 在 API 项目目录用 `docker compose stop -t 60 api` 停止旧容器，确认正常退出后仅移除旧 API 容器，保留镜像和外部数据卷，再在群晖构建、启动项目。
+   现有实例不会因保存 YAML 自动改变停止时限。新容器核对 SIGTERM、`stop_grace_period: 60s`、`UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN: "45"` 和 1 GiB 内存上限。检查健康接口以及是否发生 SIGKILL 或 OOM。
    API Compose 只包含一个 `api` 服务，不需要宿主机脚本或独立迁移容器。
    只停止而不移除旧容器，重建仍会经历临时命名，已知群晖版本可能保留错误名称。
    群晖项目“清理”的选项和实际范围需区分容器、镜像及数据，不能把删除镜像视为必要步骤。

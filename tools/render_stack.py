@@ -89,6 +89,7 @@ REVOKE ALL ON DATABASE powersync_storage FROM PUBLIC;
         serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
     )
     environment = {
+        "UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN": "45",
         "APP_DATA_DATABASE_URL": url("RUNTIME"),
         "APP_DATA_MIGRATION_URL": url("MIGRATOR"),
         "APP_DATA_SIGNING_KEY_B64": base64.b64encode(private).decode(),
@@ -109,11 +110,13 @@ REVOKE ALL ON DATABASE powersync_storage FROM PUBLIC;
     configuration["services"]["api"] = {
         "image": api_image,
         "command": api_start_command(),
+        "stop_signal": "SIGTERM",
+        "stop_grace_period": "60s",
         "restart": "unless-stopped",
         "environment": environment,
         "ports": [f"{port}:8000"],
         "depends_on": {"postgres": {"condition": "service_healthy"}},
-        "mem_limit": "384m",
+        "mem_limit": "1g",
         "healthcheck": {
             "test": [
                 "CMD",

@@ -65,7 +65,7 @@ data子目录是否已创建、目录权限和18280/18281端口尚未远程核�
 6. 使用匹配该域名的证书，从手机网络访问 `https://cznas.pp.ua:18281/health`，应返回健康状态。
    `/health` 只证明 API 和数据库可用，不代表 DSM 登录或复制链路通过。需要时开放对应路由/NAS防火墙端口。
 
-常驻内存上限为PostgreSQL 512 MiB、API 384 MiB、PowerSync 512 MiB；迁移复用API容器，不额外启动容器。
+常驻内存上限为PostgreSQL 512 MiB、API 1 GiB、PowerSync 512 MiB；迁移复用API容器，不额外启动容器。
 这些是容器上限，不是实测 NAS 内存消耗；初次验证观察 DSM 资源与容器日志。
 用户截图确认NAS内核不支持CPU CFS配额，群晖配置不设置cpus/cpu_quota/cpu_period，
 由宿主机正常调度CPU；内存限制与PowerSync进程内存上限保留。
