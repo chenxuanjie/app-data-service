@@ -22,19 +22,16 @@ app-data board-compile-library `
 
 将 `<预编译导入包目录>` 复制到 NAS 固定目录后，直接使用线上 `ghcr.io/chenxuanjie/app-data-service:nas` 镜像即可执行导入发布，**NAS 侧不需要 `bga_lib.py`、`PyYAML`、`Pillow` 或 `pdfinfo`，也无需手动改 `APP_DATA_BOARD_LIBRARY_IMPORT_ID`**。检测到 `bundle.json` 时会自动按内容指纹（`auto-<source_hash>`）判断：内容有变化（含新增、更新或回退）即自动校验并原子热切上线，内容未变化则直接返回 `already_up_to_date` 跳过。后端会逐文件校验 `bundle.json` 中登记的 SHA-256，并在同一原子发布事务中按 `retire_editions` 平滑退役旧下划线 `edition_id`（保留历史批次、收藏/投票/评论与其余存量桌游，并向客户端发出 `unpublish` + `upsert` 变更）：
 
-```bash
-docker run --rm \
-  --network postgresql-database_default \
-  -v <NAS固定导入包目录>:/import/board-library:ro \
-  -v <实际资料卷名>:/data/board-library \
-  -e APP_DATA_DATABASE_URL='<migrator 维护连接>' \
-  -e APP_DATA_BOARD_LIBRARY_SOURCE=/import/board-library \
-  -e APP_DATA_BOARD_LIBRARY_STORE=/data/board-library \
-  ghcr.io/chenxuanjie/app-data-service:nas \
-  app-data board-auto-import-library
+群晖使用 `board-game-agent` Skill 的 `scripts/nas-library-job.sh`，已登记安装位置为 `/volume1/docker/fastapi/nas-library-job.sh`。发布前核对脚本与本地一致，确认当前 API 镜像支持该包。仅在授权发布时运行下方第二条命令。
+
+```sh
+sudo sh /volume1/docker/fastapi/nas-library-job.sh --check
+sudo sh /volume1/docker/fastapi/nas-library-job.sh "<NAS固定导入包目录>"
 ```
 
-该固定命令可直接保存为群晖任务计划脚本：以后每次把新预编译包覆盖到同一 NAS 目录后点一次“运行”即可自动迁移。
+脚本按正在运行的 API 镜像 ID 启动独立的 `board-library-import`，在其中通过 `docker exec` 执行导入并保留退出码，最后主动停止和自动移除容器。迁移连接仅经标准输入传给导入进程。任务超时为一小时，非零退出必须报告失败并核对发布水位。并发时不要强删已有任务。自检不挂载资料卷，不连接数据库。旧任务计划若仍直接执行匿名容器，须改用此入口。
+
+任务计划使用已授权的本机执行身份，记录命令退出码。
 
 ### 路径二：开发机直连即时编译导入
 
