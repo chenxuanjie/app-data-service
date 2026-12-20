@@ -24,6 +24,8 @@ class Record(BaseModel):
 
 
 class Source(Record):
+    page_start: int | None = Field(default=None, gt=0)
+    page_end: int | None = Field(default=None, gt=0)
     source_id: Id
     title: Text
     authority: Authority
@@ -46,6 +48,8 @@ class Picture(Record):
 
 
 class Item(Record):
+    expansion_id: Id | None = None
+    requires_expansion_ids: list[Id] = Field(default_factory=list)
     id: Id
     order: int = Field(gt=0)
     question: Text
@@ -62,6 +66,8 @@ class Item(Record):
 
 
 class Document(Record):
+    expansion_id: Id | None = None
+    expansion_title: Text | None = None
     schema_version: Literal[2]
     game_id: Id
     game_slug: Text
@@ -104,7 +110,7 @@ INLINE = {
 BLOCKS = {"paragraph", "bullet_list", "ordered_list", "list_item", "blockquote"}
 
 
-def parse_body(text, game, public):
+def parse_body(text, game, public, expansion=None):
     images, remove = {}, set()
     lines = text.splitlines()
     media = {m["id"]: m for m in game.get("media", [])}
@@ -144,7 +150,7 @@ def parse_body(text, game, public):
             key = match[2]
             m = media.get(key)
             require(
-                m and m["role"] == "faq_inline" and not m.get("expansion_id"),
+                m and m["role"] == "faq_inline" and m.get("expansion_id") == expansion,
                 f"FAQ 配图不存在或越界 {key}",
             )
             require(
@@ -167,6 +173,31 @@ def parse_body(text, game, public):
 
 
 def source_row(ref, source):
+    if ref["kind"] == "pdf":
+        start, end = ref.get("page_start"), ref.get("page_end")
+        require(
+            source["status"] == "available"
+            and source["kind"] in ("faq", "rulebook", "errata")
+            and ref["authority"] == source["authority"] == "official"
+            and source.get("sha256")
+            and ref.get("file_sha256") == source["sha256"]
+            and (ref.get("quote") or "").strip()
+            and type(start) is int
+            and type(end) is int
+            and 0 < start <= end,
+            "invalid PDF FAQ evidence",
+        )
+        check_url(source["source_url"])
+        return {
+            "source_id": source["id"],
+            "title": f"{source['id']} p.{start}",
+            "authority": "official",
+            "author_role": "publisher",
+            "permalink": source["source_url"].split("#")[0] + f"#page={start}",
+            "retrieved_at": str(source["retrieved_at"]),
+            "page_start": start,
+            "page_end": end,
+        }
     require(
         source["status"] == "available" and source["kind"] in ("faq", "ruling", "errata"),
         "FAQ 必须来自可核实外部问答",
@@ -221,13 +252,15 @@ def source_row(ref, source):
     return row
 
 
-def validate_faq(payload, edition_id, slug):
+def validate_faq(payload, edition_id, slug, expansion=None):
     try:
         doc = Document.model_validate(payload)
     except ValueError:
         raise ValueError("invalid_faq_document") from None
     require(
         type(payload["schema_version"]) is int
+        and doc.expansion_id == expansion
+        and bool(doc.expansion_title) == bool(expansion)
         and doc.game_id == edition_id
         and doc.game_slug == slug
         and doc.item_count == len(doc.items) == len({x.id for x in doc.items}),
@@ -236,7 +269,11 @@ def validate_faq(payload, edition_id, slug):
     pictures = {}
     for i, x in enumerate(doc.items, 1):
         require(
-            x.order == i
+            x.expansion_id == expansion
+            and (
+                expansion in x.requires_expansion_ids if expansion else not x.requires_expansion_ids
+            )
+            and x.order == i
             and len(set(x.ruleset_ids)) == len(x.ruleset_ids) == len(x.ruleset_labels)
             and all(
                 (rid == "unknown") == (label == "未标印次")
@@ -297,6 +334,7 @@ def validate_faq(payload, edition_id, slug):
             media.append(
                 dict(
                     id=pic.id,
+                    expansion_id=expansion,
                     role="faq_inline",
                     sha256=pic.file_sha256,
                     width=pic.width,
@@ -305,19 +343,25 @@ def validate_faq(payload, edition_id, slug):
             )
         require(
             not parse_body(x.question, {}, False)[0]
-            and parse_body(x.body_markdown, dict(id=edition_id, media=media), False)[0]
+            and parse_body(x.body_markdown, dict(id=edition_id, media=media), False, expansion)[0]
             == [pic.model_dump() for pic in x.images],
             "body",
         )
     return doc
 
 
-def compile_reader_faq(game, docs, chunks, sources, payload):
+def compile_reader_faq(game, docs, chunks, sources, payload, *, expansion=None):
     selected = {}
     labels = {r["id"]: r["label"] for r in game["rulesets"]} | {"unknown": "未标印次"}
     used = set()
     for chunk in chunks:
         if chunk.get("reader") is not True:
+            continue
+        if chunk.get("expansion_id") != expansion:
+            require(
+                chunk.get("expansion_id") in {None, *(e["id"] for e in game.get("expansions", []))},
+                "scope",
+            )
             continue
         key = chunk["id"]
         doc = docs[chunk["doc"]]
@@ -328,16 +372,25 @@ def compile_reader_faq(game, docs, chunks, sources, payload):
             and doc["publish_reader_doc"]
             and doc["visibility"] == chunk["visibility"] == "public"
             and doc["language"] == "zh-Hans"
-            and not doc.get("expansion_id")
-            and not chunk["expansion_id"]
-            and not chunk["requires_expansion_ids"]
+            and doc.get("expansion_id") == expansion
+            and (
+                expansion in chunk["requires_expansion_ids"]
+                if expansion
+                else not chunk["requires_expansion_ids"]
+            )
             and chunk["content_type"] in ("faq", "ruling")
             and set(chunk["ruleset_ids"]) <= set(doc["ruleset_ids"]),
             "reader",
         )
         selected[key] = chunk
     if payload is not None:
-        reader = validate_faq(payload, game["id"], game["slug"])
+        reader = validate_faq(payload, game["id"], game["slug"], expansion)
+        if expansion:
+            titles = {e["id"]: e["titles"]["zhHans"] for e in game["expansions"]}
+            require(reader.expansion_title == titles[expansion], "expansion title")
+            require(
+                all(set(i.requires_expansion_ids) <= titles.keys() for i in reader.items), "scope"
+            )
         require(
             reader.game_title == game["titles"]["zhHans"]
             and set(selected) == {x.id for x in reader.items},
@@ -351,7 +404,7 @@ def compile_reader_faq(game, docs, chunks, sources, payload):
                 sid = ref["source_id"]
                 require(
                     sid in doc["derived_from"]
-                    and not sources[sid].get("expansion_id")
+                    and sources[sid].get("expansion_id") in (None, expansion)
                     and ref.get("file_sha256") == sources[sid].get("sha256"),
                     "source",
                 )
@@ -364,11 +417,12 @@ def compile_reader_faq(game, docs, chunks, sources, payload):
                 and (not x.disputed and x.content_processing != "ai_synthesis" or len(refs) > 1),
                 "evidence",
             )
-            images, rag = parse_body(x.body_markdown, game, True)
+            images, rag = parse_body(x.body_markdown, game, True, expansion)
             used.update(pic.id for pic in x.images)
             require(
                 images == [pic.model_dump() for pic in x.images]
                 and row["content"] == f"**问**：{x.question}\n\n**答**：{rag}"
+                and x.requires_expansion_ids == row["requires_expansion_ids"]
                 and x.authority == row["authority"]
                 and row["content_origin"] == doc["content_origin"]
                 and x.content_processing == row["content_processing"]
@@ -384,10 +438,16 @@ def compile_reader_faq(game, docs, chunks, sources, payload):
     else:
         require(not selected, "missing reader")
     for media in game.get("media", []):
-        if media["role"] == "faq_inline" and media["publish_file"]:
+        if (
+            media["role"] == "faq_inline"
+            and media["publish_file"]
+            and media.get("expansion_id") == expansion
+        ):
             require(
                 media.get("file")
-                and media["file"].startswith("media/faq/")
+                and media["file"].startswith(
+                    f"media/expansions/{expansion}/faq/" if expansion else "media/faq/"
+                )
                 and media["file"].endswith((".webp", ".png")),
                 "image path",
             )
@@ -397,7 +457,7 @@ def compile_reader_faq(game, docs, chunks, sources, payload):
                 and original.get("image_subject") == "faq_inline"
                 and original.get("allow_media_derivative") is True
                 and original["status"] == "available"
-                and not original.get("expansion_id"),
+                and original.get("expansion_id") == expansion,
                 "unauthorized picture",
             )
     if selected:

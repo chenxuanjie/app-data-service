@@ -332,10 +332,14 @@ class LibraryPlan:
 
 
 def register_generated_faq_resource(
-    plan, edition_id, content_bytes, *, language, derived_from_doc_ids
+    plan, edition_id, content_bytes, *, language, derived_from_doc_ids, expansion=None
 ):
     """The only public JSON producer. Never dispatch here based on manifest fields."""
     key = identifier(f"{identifier(edition_id)}:derived:faq")
+    path = FAQ_PATH
+    if expansion:
+        key = identifier(f"{key}:{identifier(expansion)}")
+        path = f"generated/expansions/{expansion}/faq.json"
     edition = next((r for r in plan.rows[m.editions.name] if r["id"] == edition_id), None)
     if edition is None or language != "zh-Hans":
         raise ValueError("invalid_faq_edition_or_language")
@@ -345,13 +349,12 @@ def register_generated_faq_resource(
         payload = json.loads(content_bytes.decode("utf-8"), object_pairs_hook=_json_object)
     except (ValueError, RecursionError):
         raise ValueError("invalid_faq_json") from None
-    validate_faq(payload, edition_id, edition["slug"])
+    validate_faq(payload, edition_id, edition["slug"], expansion)
     resources = plan.rows[m.resources.name]
     if len(resources) >= 10000:
         raise ValueError("library_resource_budget")
     if any(
-        r["id"] == key or (r["edition_id"] == edition_id and r["path"] == FAQ_PATH)
-        for r in resources
+        r["id"] == key or (r["edition_id"] == edition_id and r["path"] == path) for r in resources
     ):
         raise ValueError("generated_faq_collision")
     refs = sorted(
@@ -364,7 +367,7 @@ def register_generated_faq_resource(
         and r["enabled"]
         and r["status"] == "available"
         and r["file_sha256"]
-        and not r.get("expansion_id")
+        and r.get("expansion_id") == expansion
         and r["document_type"] == "faq"
         and r["language"] == language
         and r["origin"] in ("original", "original_excerpt", "local_summary", "local_translation")
@@ -377,12 +380,12 @@ def register_generated_faq_resource(
         row for row in plan.rows[m.bindings.name] if row["resource_id"] not in refs
     ]
     authorities = {x["authority"] for x in payload["items"]}
-    digest = plan.add_generated_file(f"games/{edition_id}/{FAQ_PATH}", content_bytes)
+    digest = plan.add_generated_file(f"games/{edition_id}/{path}", content_bytes)
     resources.append(
         {
             "id": key,
             "edition_id": edition_id,
-            "path": FAQ_PATH,
+            "path": path,
             "document_type": "faq",
             "origin": "compiled",
             "visibility": "public",
@@ -392,8 +395,8 @@ def register_generated_faq_resource(
             "status": "available",
             "enabled": True,
             "ai_enabled": False,
-            "expansion_id": None,
-            "priority": 0,
+            "expansion_id": expansion,
+            "priority": 1000 if expansion else 0,
             "review_status": "unreviewed",
             "observed_file": "present",
             "file_sha256": digest,
@@ -415,6 +418,8 @@ def register_generated_faq_resource(
                 "resolved_source_id": ref,
             }
         )
+    if expansion:
+        return key
     bindings = plan.rows[m.bindings.name]
     for row in bindings:
         if (row["edition_id"], row["kind"], row["locale"]) == (edition_id, "faq", "zhHans"):
@@ -425,7 +430,7 @@ def register_generated_faq_resource(
             "kind": "faq",
             "locale": "zhHans",
             "position": 0,
-            "path": FAQ_PATH,
+            "path": path,
             "resource_id": key,
         }
     )

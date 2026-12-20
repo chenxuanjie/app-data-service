@@ -3,6 +3,29 @@
     "Item": {
       "additionalProperties": false,
       "properties": {
+        "expansion_id": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "pattern": "^[a-z0-9][a-z0-9.-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Expansion Id"
+        },
+        "requires_expansion_ids": {
+          "items": {
+            "maxLength": 128,
+            "pattern": "^[a-z0-9][a-z0-9.-]*$",
+            "type": "string"
+          },
+          "title": "Requires Expansion Ids",
+          "type": "array"
+        },
         "id": {
           "maxLength": 128,
           "pattern": "^[a-z0-9][a-z0-9.-]*$",
@@ -179,6 +202,32 @@
     "Source": {
       "additionalProperties": false,
       "properties": {
+        "page_start": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Page Start"
+        },
+        "page_end": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Page End"
+        },
         "source_id": {
           "maxLength": 128,
           "pattern": "^[a-z0-9][a-z0-9.-]*$",
@@ -300,6 +349,35 @@
   },
   "additionalProperties": false,
   "properties": {
+    "expansion_id": {
+      "anyOf": [
+        {
+          "maxLength": 128,
+          "pattern": "^[a-z0-9][a-z0-9.-]*$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Expansion Id"
+    },
+    "expansion_title": {
+      "anyOf": [
+        {
+          "maxLength": 1048576,
+          "minLength": 1,
+          "pattern": "\\S",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Expansion Title"
+    },
     "schema_version": {
       "const": 2,
       "title": "Schema Version",

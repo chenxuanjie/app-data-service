@@ -261,6 +261,9 @@ def _records(plan, record, prefix):
                 "expansion_id": expansion["id"],
                 "kind": expansion["kind"],
                 "titles": expansion["titles"],
+                "display": expansion.get("display", {}),
+                "coverage": expansion.get("coverage", {}),
+                "changes": expansion.get("changes", []),
                 "aliases": expansion["aliases"],
                 "bgg_id": expansion.get("bgg_id"),
                 "release_year": expansion.get("release_year"),
@@ -337,14 +340,25 @@ def _records(plan, record, prefix):
             publish=row["publish_reader_doc"] and doc_kind != "faq",
             derived=row["derived_from"],
         )
-    compiled = compile_reader_faq(
-        game, docs, record["chunks"].values(), sources, record.get("reader_faq")
-    )
-    if compiled is not None:
-        content, doc_ids = compiled
-        register_generated_faq_resource(
-            plan, key, content, language="zh-Hans", derived_from_doc_ids=doc_ids
+    groups = record.get("expansion_faq", {})
+    scopes = {x["id"] for x in game.get("expansions", [])}
+    if not isinstance(groups, dict) or groups.keys() - scopes:
+        raise ValueError("invalid_faq_scope")
+    for scope_id in [None, *sorted(scopes)]:
+        payload = groups.get(scope_id) if scope_id else record.get("reader_faq")
+        compiled = compile_reader_faq(
+            game, docs, record["chunks"].values(), sources, payload, expansion=scope_id
         )
+        if compiled is not None:
+            content, doc_ids = compiled
+            register_generated_faq_resource(
+                plan,
+                key,
+                content,
+                language="zh-Hans",
+                derived_from_doc_ids=doc_ids,
+                expansion=scope_id,
+            )
     for row in game["rulesets"]:
         source = sources[row["source_id"]]
         plan.rows[m.rulesets.name].append(
@@ -391,7 +405,11 @@ def _records(plan, record, prefix):
                 if (
                     ref["source_id"] not in doc["derived_from"]
                     or ref["authority"] != src["authority"]
-                    or src["kind"] not in ("faq", "ruling", "errata")
+                    or src.get("expansion_id") not in (None, row.get("expansion_id"))
+                    or (
+                        src["kind"] not in ("faq", "ruling", "errata")
+                        and not (ref["kind"] == "pdf" and src["kind"] == "rulebook")
+                    )
                 ):
                     raise ValueError("invalid_faq_evidence")
         refs = [

@@ -192,6 +192,9 @@ expansions = table(
     sa.Column("incompatibility_refs", JSONB, nullable=False, server_default="{}"),
     sa.Column("status", sa.Text, nullable=False),
     sa.Column("linked_edition_id", sa.Text),
+    sa.Column("display", JSONB, nullable=False, server_default="{}"),
+    sa.Column("coverage", JSONB, nullable=False, server_default="{}"),
+    sa.Column("changes", JSONB, nullable=False, server_default="[]"),
     sa.Column("sort_order", sa.Integer, nullable=False, server_default="0"),
     edition_fk(),
 )

@@ -770,3 +770,36 @@ def test_disputed_or_edited_cannot_override_ai(tmp_path, faq_record):
     ]:
         row.update(content_processing=process, disputed=disputed)
         assert not build_plan(tmp_path, faq_record).rows[m.rule_chunks.name][0]["ai_enabled"]
+
+
+def test_expansion_faq_is_scoped(tmp_path, faq_record):
+    r = faq_record
+    game = r["game"]
+    game["expansions"] = [
+        dict(
+            id="pantheon",
+            titles={"zhHans": "万神殿"},
+            kind="major_expansion",
+            compatible_rulesets="all",
+            aliases=[],
+            requires=[],
+            status="complete",
+            display={"score": "8.4"},
+        )
+    ]
+    r["expansion_relations"] = {"pantheon": {"incompatible": {}}}
+    faq = r.pop("reader_faq")
+    r["expansion_faq"] = {"pantheon": faq}
+    faq.update(expansion_id="pantheon", expansion_title="万神殿")
+    game["rule_docs"][0]["expansion_id"] = "pantheon"
+    for obj in (faq["items"][0], r["chunks"]["faq.answer"]):
+        obj.update(expansion_id="pantheon", requires_expansion_ids=["pantheon"])
+    plan = build_plan(tmp_path, r)
+    assert plan.rows[m.expansions.name][0]["display"]["score"] == "8.4"
+    (generated_row,) = [x for x in plan.rows[m.resources.name] if x["origin"] == "compiled"]
+    assert generated_row["path"] == "generated/expansions/pantheon/faq.json"
+    assert generated_row["expansion_id"] == "pantheon"
+    assert not plan.rows[m.bindings.name]
+    faq["items"][0]["requires_expansion_ids"] = []
+    with pytest.raises(ValueError):
+        build_plan(tmp_path, r)
