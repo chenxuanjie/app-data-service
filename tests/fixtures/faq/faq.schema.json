@@ -1,0 +1,436 @@
+{
+  "$defs": {
+    "Item": {
+      "additionalProperties": false,
+      "properties": {
+        "expansion_id": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "pattern": "^[a-z0-9][a-z0-9.-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Expansion Id"
+        },
+        "requires_expansion_ids": {
+          "items": {
+            "maxLength": 128,
+            "pattern": "^[a-z0-9][a-z0-9.-]*$",
+            "type": "string"
+          },
+          "title": "Requires Expansion Ids",
+          "type": "array"
+        },
+        "id": {
+          "maxLength": 128,
+          "pattern": "^[a-z0-9][a-z0-9.-]*$",
+          "title": "Id",
+          "type": "string"
+        },
+        "order": {
+          "exclusiveMinimum": 0,
+          "title": "Order",
+          "type": "integer"
+        },
+        "question": {
+          "maxLength": 1048576,
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Question",
+          "type": "string"
+        },
+        "body_markdown": {
+          "maxLength": 1048576,
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Body Markdown",
+          "type": "string"
+        },
+        "authority": {
+          "enum": [
+            "official",
+            "designer_ruling",
+            "community"
+          ],
+          "title": "Authority",
+          "type": "string"
+        },
+        "author_role": {
+          "enum": [
+            "support",
+            "designer",
+            "publisher",
+            "community"
+          ],
+          "title": "Author Role",
+          "type": "string"
+        },
+        "content_origin": {
+          "enum": [
+            "original",
+            "local_translation",
+            "local_summary"
+          ],
+          "title": "Content Origin",
+          "type": "string"
+        },
+        "content_processing": {
+          "enum": [
+            "faithful",
+            "ai_edited",
+            "ai_summary",
+            "ai_synthesis"
+          ],
+          "title": "Content Processing",
+          "type": "string"
+        },
+        "disputed": {
+          "title": "Disputed",
+          "type": "boolean"
+        },
+        "ruleset_ids": {
+          "items": {
+            "maxLength": 1048576,
+            "minLength": 1,
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Ruleset Ids",
+          "type": "array"
+        },
+        "ruleset_labels": {
+          "items": {
+            "maxLength": 1048576,
+            "minLength": 1,
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Ruleset Labels",
+          "type": "array"
+        },
+        "sources": {
+          "items": {
+            "$ref": "#/$defs/Source"
+          },
+          "minItems": 1,
+          "title": "Sources",
+          "type": "array"
+        },
+        "images": {
+          "items": {
+            "$ref": "#/$defs/Picture"
+          },
+          "title": "Images",
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "order",
+        "question",
+        "body_markdown",
+        "authority",
+        "author_role",
+        "content_origin",
+        "content_processing",
+        "disputed",
+        "ruleset_ids",
+        "ruleset_labels",
+        "sources",
+        "images"
+      ],
+      "title": "Item",
+      "type": "object"
+    },
+    "Picture": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "maxLength": 128,
+          "pattern": "^[a-z0-9][a-z0-9.-]*$",
+          "title": "Id",
+          "type": "string"
+        },
+        "resource_id": {
+          "maxLength": 1048576,
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Resource Id",
+          "type": "string"
+        },
+        "width": {
+          "exclusiveMinimum": 0,
+          "title": "Width",
+          "type": "integer"
+        },
+        "height": {
+          "exclusiveMinimum": 0,
+          "title": "Height",
+          "type": "integer"
+        },
+        "alt": {
+          "maxLength": 1048576,
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Alt",
+          "type": "string"
+        },
+        "file_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "File Sha256",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "resource_id",
+        "width",
+        "height",
+        "alt",
+        "file_sha256"
+      ],
+      "title": "Picture",
+      "type": "object"
+    },
+    "Source": {
+      "additionalProperties": false,
+      "properties": {
+        "page_start": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Page Start"
+        },
+        "page_end": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Page End"
+        },
+        "source_id": {
+          "maxLength": 128,
+          "pattern": "^[a-z0-9][a-z0-9.-]*$",
+          "title": "Source Id",
+          "type": "string"
+        },
+        "title": {
+          "maxLength": 1048576,
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Title",
+          "type": "string"
+        },
+        "authority": {
+          "enum": [
+            "official",
+            "designer_ruling",
+            "community"
+          ],
+          "title": "Authority",
+          "type": "string"
+        },
+        "author_role": {
+          "enum": [
+            "support",
+            "designer",
+            "publisher",
+            "community"
+          ],
+          "title": "Author Role",
+          "type": "string"
+        },
+        "permalink": {
+          "maxLength": 1048576,
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Permalink",
+          "type": "string"
+        },
+        "retrieved_at": {
+          "maxLength": 1048576,
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Retrieved At",
+          "type": "string"
+        },
+        "author": {
+          "anyOf": [
+            {
+              "maxLength": 1048576,
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Author"
+        },
+        "post_id": {
+          "anyOf": [
+            {
+              "maxLength": 1048576,
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Post Id"
+        },
+        "posted_at": {
+          "anyOf": [
+            {
+              "maxLength": 1048576,
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Posted At"
+        },
+        "question_url": {
+          "anyOf": [
+            {
+              "maxLength": 1048576,
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Question Url"
+        }
+      },
+      "required": [
+        "source_id",
+        "title",
+        "authority",
+        "author_role",
+        "permalink",
+        "retrieved_at"
+      ],
+      "title": "Source",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "expansion_id": {
+      "anyOf": [
+        {
+          "maxLength": 128,
+          "pattern": "^[a-z0-9][a-z0-9.-]*$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Expansion Id"
+    },
+    "expansion_title": {
+      "anyOf": [
+        {
+          "maxLength": 1048576,
+          "minLength": 1,
+          "pattern": "\\S",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Expansion Title"
+    },
+    "schema_version": {
+      "const": 2,
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "game_id": {
+      "maxLength": 128,
+      "pattern": "^[a-z0-9][a-z0-9.-]*$",
+      "title": "Game Id",
+      "type": "string"
+    },
+    "game_slug": {
+      "maxLength": 1048576,
+      "minLength": 1,
+      "pattern": "\\S",
+      "title": "Game Slug",
+      "type": "string"
+    },
+    "game_title": {
+      "maxLength": 1048576,
+      "minLength": 1,
+      "pattern": "\\S",
+      "title": "Game Title",
+      "type": "string"
+    },
+    "language": {
+      "const": "zh-Hans",
+      "title": "Language",
+      "type": "string"
+    },
+    "item_count": {
+      "exclusiveMinimum": 0,
+      "title": "Item Count",
+      "type": "integer"
+    },
+    "items": {
+      "items": {
+        "$ref": "#/$defs/Item"
+      },
+      "minItems": 1,
+      "title": "Items",
+      "type": "array"
+    }
+  },
+  "required": [
+    "schema_version",
+    "game_id",
+    "game_slug",
+    "game_title",
+    "language",
+    "item_count",
+    "items"
+  ],
+  "title": "Document",
+  "type": "object"
+}

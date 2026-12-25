@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "game_id": "url-guard-game",
+  "game_slug": "url_guard_game",
+  "game_title": "链接安全测试",
+  "language": "zh-Hans",
+  "item_count": 1,
+  "items": [
+    {
+      "id": "faq.url-sanitization",
+      "order": 1,
+      "question": "非 HTTPS 或畸形链接应当如何处理？",
+      "body_markdown": "保留合法正文，[不安全链接](javascript:alert(1)) 与 [明文链接](http://example.com/bad) 降级为纯文本，而 [安全官方页](https://example.com/safe) 仍可点击。",
+      "authority": "official",
+      "content_origin": "local_summary",
+      "ruleset_ids": [
+        "unknown"
+      ],
+      "ruleset_labels": [
+        "未标印次"
+      ],
+      "sources": [
+        {
+          "source_id": "bad-http",
+          "title": "Plain HTTP",
+          "permalink": "http://example.com/plain",
+          "authority": "official"
+        },
+        {
+          "source_id": "bad-js",
+          "title": "JS Scheme",
+          "permalink": "javascript:alert(1)",
+          "authority": "official"
+        },
+        {
+          "source_id": "bad-auth",
+          "title": "Userinfo URL",
+          "permalink": "https://user:pass@example.com/secret",
+          "authority": "official"
+        },
+        {
+          "source_id": "bad-ctrl",
+          "title": "Control Char URL",
+          "permalink": "https://example.com/bad\nline",
+          "authority": "official"
+        },
+        {
+          "source_id": "good-https",
+          "title": "Valid Official Page",
+          "permalink": "https://example.com/official-faq",
+          "authority": "official",
+          "retrieved_at": "2026-12-15"
+        }
+      ]
+    }
+  ]
+}

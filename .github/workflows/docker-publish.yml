@@ -1,0 +1,201 @@
+name: Build and publish API image
+
+on:
+  push:
+    branches: ['**']
+    tags: ['api-nas-v*']
+    paths-ignore: ['**/*.md', 'tests/**', 'docs/**']
+  pull_request:
+    branches: [main, develop]
+  workflow_dispatch:
+    inputs:
+      delivery_mode:
+        description: Publish the verified NAS image or verify build only
+        type: choice
+        options: [publish-nas, build]
+        default: publish-nas
+      expected_commit:
+        description: Exact Git SHA supplied by the publisher
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: api-image-${{ (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.delivery_mode == 'build')) && github.ref || 'nas' }}
+  cancel-in-progress: false
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout committed sources
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Check source and select the image tag
+        id: image
+        env:
+          DELIVERY_MODE: ${{ inputs.delivery_mode }}
+          EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+        run: |
+          set -euo pipefail
+          revision=$(git rev-parse HEAD)
+          test "$revision" = "$GITHUB_SHA"
+          if [[ -n "$EXPECTED_COMMIT" ]]; then test "$revision" = "$EXPECTED_COMMIT"; fi
+          base_image="$(awk 'NR == 1 && $1 == "FROM" { print $2 }' Dockerfile)"
+          test -n "$base_image"
+          base_image_key="$(printf '%s' "$base_image" | sha256sum | cut -c1-16)"
+          printf 'base_image=%s\nbase_image_key=%s\n' "$base_image" "$base_image_key" >> "$GITHUB_OUTPUT"
+          python3 tools/ghcr_metadata.py select
+
+      - name: Restore locked Linux Python wheels cache
+        id: wheels-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: .docker-wheels
+          key: api-wheels-linux-amd64-${{ steps.image.outputs.base_image_key }}-${{ hashFiles('requirements-runtime.lock') }}
+
+      - name: Prepare locked Linux Python wheels
+        if: steps.wheels-cache.outputs.cache-hit != 'true'
+        env:
+          BASE_IMAGE: ${{ steps.image.outputs.base_image }}
+        run: |
+          set -euo pipefail
+          rm -rf .docker-wheels
+          mkdir -p .docker-wheels
+          docker run --rm --user "$(id -u):$(id -g)" \
+            --env HOME=/tmp \
+            --volume "$PWD:/workspace" --workdir /workspace \
+            "$BASE_IMAGE" \
+            python -m pip download --disable-pip-version-check \
+              --only-binary=:all: --no-deps \
+              --timeout 120 --retries 5 \
+              --dest .docker-wheels -r requirements-runtime.lock
+
+      - name: Confirm source tree is unchanged
+        run: test -z "$(git status --porcelain)"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Build local API image for verification
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          provenance: false
+          tags: ${{ steps.image.outputs.build_tag }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.image.outputs.version }}
+          cache-from: type=gha,scope=api-linux-amd64
+          cache-to: type=gha,mode=max,scope=api-linux-amd64
+
+      - name: Verify the built API image before publishing
+        id: verify
+        env:
+          BUILD_IMAGE: ${{ steps.image.outputs.build_tag }}
+          APP_VERSION: ${{ steps.image.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 tools/ghcr_metadata.py verify \
+            --image "$BUILD_IMAGE" \
+            --repository "$GITHUB_REPOSITORY" \
+            --commit "$GITHUB_SHA" \
+            --version "$APP_VERSION" \
+            --output release/ghcr/validation.json \
+            --github-output "$GITHUB_OUTPUT"
+          test -z "$(git status --porcelain)"
+
+      - name: Log in to GHCR
+        if: steps.image.outputs.publish == 'true'
+        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish verified NAS channel image
+        if: steps.image.outputs.publish == 'true'
+        id: publish
+        env:
+          IMAGE: ${{ steps.image.outputs.image }}
+          BUILD_IMAGE: ${{ steps.image.outputs.build_tag }}
+          CHANNEL_IMAGE: ${{ steps.image.outputs.channel_tag }}
+          APP_VERSION: ${{ steps.image.outputs.version }}
+        run: |
+          set -euo pipefail
+          docker tag "$BUILD_IMAGE" "$CHANNEL_IMAGE"
+          pushed=false
+          for attempt in 1 2 3; do
+            if docker push "$CHANNEL_IMAGE" | tee "$RUNNER_TEMP/api-docker-push.log"; then
+              pushed=true
+              break
+            fi
+            echo "GHCR push attempt $attempt failed; retrying..." >&2
+            sleep 5
+          done
+          test "$pushed" = true
+          push_digest=$(sed -n 's/.*digest: \(sha256:[0-9a-f]\{64\}\).*/\1/p' "$RUNNER_TEMP/api-docker-push.log" | tail -n 1)
+          channel_digest=""
+          for attempt in 1 2 3; do
+            channel_digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$CHANNEL_IMAGE" || true)
+            if [[ -n "$channel_digest" ]] && { [[ -z "$push_digest" ]] || [[ "$channel_digest" == "$push_digest" ]]; }; then
+              break
+            fi
+            echo "Waiting for GHCR channel digest match (attempt $attempt)..." >&2
+            sleep 3
+          done
+          test -n "$channel_digest"
+          if [[ -n "$push_digest" && "$channel_digest" != "$push_digest" ]]; then
+            echo "The NAS channel refers to $channel_digest instead of $push_digest." >&2
+            exit 1
+          fi
+          docker buildx imagetools inspect "$IMAGE@$channel_digest" >/dev/null
+          printf 'digest=%s\n' "$channel_digest" >> "$GITHUB_OUTPUT"
+          {
+            printf 'Published API image: `%s@%s`\n' "$IMAGE" "$channel_digest"
+            printf 'Channel tag: `%s`\n' "$CHANNEL_IMAGE"
+            printf 'Version: `%s`\n' "$APP_VERSION"
+            printf 'Source commit: `%s`\n' "$GITHUB_SHA"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Record delivery manifest and checksums
+        env:
+          DELIVERY_MODE: ${{ steps.image.outputs.delivery_mode }}
+          IMAGE: ${{ steps.image.outputs.image }}
+          TARGET_TAG: ${{ steps.image.outputs.tag }}
+          APP_VERSION: ${{ steps.image.outputs.version }}
+          IMAGE_ID: ${{ steps.verify.outputs.image_id }}
+          PUBLISHED_DIGEST: ${{ steps.publish.outputs.digest }}
+        run: |
+          set -euo pipefail
+          python3 tools/ghcr_metadata.py record \
+            --mode "$DELIVERY_MODE" \
+            --image "$IMAGE" \
+            --tag "$TARGET_TAG" \
+            --version "$APP_VERSION" \
+            --commit "$GITHUB_SHA" \
+            --image-id "$IMAGE_ID" \
+            --digest "$PUBLISHED_DIGEST" \
+            --validation release/ghcr/validation.json \
+            --output release/ghcr
+
+      - name: Upload delivery records
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: api-ghcr-deployment
+          path: release/ghcr/
+          if-no-files-found: ignore
+          retention-days: 30

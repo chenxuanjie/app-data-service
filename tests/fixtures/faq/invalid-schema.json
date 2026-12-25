@@ -1,0 +1,25 @@
+{
+  "schema_version": 2,
+  "game_id": "exploding-kittens",
+  "game_slug": "exploding_kittens",
+  "game_title": "炸弹猫咪",
+  "language": "zh-Hans",
+  "item_count": 99,
+  "items": [
+    {
+      "id": "faq.version-mismatch",
+      "order": 1,
+      "question": "不兼容版本测试",
+      "body_markdown": "应被 v1 解析器拒绝。",
+      "authority": "official",
+      "content_origin": "local_summary",
+      "ruleset_ids": [
+        "unknown"
+      ],
+      "ruleset_labels": [
+        "未标印次"
+      ],
+      "sources": []
+    }
+  ]
+}

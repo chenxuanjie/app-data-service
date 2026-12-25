@@ -1,0 +1,79 @@
+{
+  "schema_version": 2,
+  "game_id": "exploding-kittens",
+  "game_slug": "exploding_kittens",
+  "game_title": "炸弹猫咪",
+  "language": "zh-Hans",
+  "item_count": 2,
+  "items": [
+    {
+      "id": "faq.defuse-draw",
+      "order": 1,
+      "question": "打出拆除牌后，我还需要抽牌吗？",
+      "body_markdown": "打出**拆除牌**并解除爆炸猫后，你的回合结束，无须抽牌。\n\n以下是对应的规则图片。\n\n![拆除牌规则说明](faq-image:defuse-draw-01)",
+      "authority": "official",
+      "author_role": "support",
+      "content_origin": "local_translation",
+      "content_processing": "faithful",
+      "disputed": false,
+      "ruleset_ids": [
+        "unknown"
+      ],
+      "ruleset_labels": [
+        "未标印次"
+      ],
+      "sources": [
+        {
+          "source_id": "faq-defuse-draw",
+          "permalink": "https://exploding-kittens.gorgias.help/en-US/draw-after-defuse-9456371",
+          "title": "Draw after defuse?",
+          "retrieved_at": "2026-12-15",
+          "authority": "official",
+          "author_role": "support"
+        }
+      ],
+      "images": [
+        {
+          "id": "defuse-draw-01",
+          "resource_id": "exploding-kittens:media:defuse-draw-01",
+          "width": 349,
+          "height": 409,
+          "file_sha256": "7f99a70d628f11fe707c9c7c11af5e906a3c59c0a1f9ba5807f0c0071bc4ff91",
+          "alt": "拆除牌规则说明"
+        }
+      ]
+    },
+    {
+      "id": "faq.community-57639",
+      "order": 2,
+      "question": "受攻击后第一回合拆除了爆炸猫，还要继续吗？",
+      "body_markdown": "该玩家认为，第一回合结束后还要进行第二回合。",
+      "authority": "community",
+      "author_role": "community",
+      "content_origin": "local_summary",
+      "content_processing": "ai_summary",
+      "disputed": false,
+      "ruleset_ids": [
+        "unknown"
+      ],
+      "ruleset_labels": [
+        "未标印次"
+      ],
+      "sources": [
+        {
+          "source_id": "stack-57639",
+          "permalink": "https://boardgames.stackexchange.com/a/57639",
+          "title": "Attack and Defuse",
+          "retrieved_at": "2026-12-19",
+          "authority": "community",
+          "author_role": "community",
+          "author": "zovits",
+          "post_id": "57639",
+          "posted_at": "2022-07-13",
+          "question_url": "https://boardgames.stackexchange.com/questions/57633"
+        }
+      ],
+      "images": []
+    }
+  ]
+}

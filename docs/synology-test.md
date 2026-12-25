@@ -32,7 +32,7 @@ fastapi-0.2.0中的0.2.0是本项目API服务版本；FastAPI框架依赖自身�
 旧的一体TAR、reports和冗余交付目录已清理。包名使用英文组件名和软件版本；镜像架构、基础系统变体、完整构建标签及摘要记录在metadata中。
 在release根目录执行 `sha256sum -c metadata/checksums.sha256` 可核对三个文件。
 
-折日 APK 位于 `C:/Study/MyCode/MyProject/zheri/release/zheri-0.11.0+60.apk`。
+折日 APK 位于 `C:/Study/MyCode/MyProject/apps/zheri/release/zheri-0.11.0+60.apk`。
 本次仅生成本地文件，没有上传到 WebDAV 或更新远程 OTA。
 
 ## 环境与部署
@@ -65,7 +65,7 @@ data子目录是否已创建、目录权限和18280/18281端口尚未远程核�
 6. 使用匹配该域名的证书，从手机网络访问 `https://cznas.pp.ua:18281/health`，应返回健康状态。
    `/health` 只证明 API 和数据库可用，不代表 DSM 登录或复制链路通过。需要时开放对应路由/NAS防火墙端口。
 
-常驻内存上限为PostgreSQL 512 MiB、API 384 MiB、PowerSync 512 MiB；迁移复用API容器，不额外启动容器。
+常驻内存上限为PostgreSQL 512 MiB、API 1 GiB、PowerSync 512 MiB；迁移复用API容器，不额外启动容器。
 这些是容器上限，不是实测 NAS 内存消耗；初次验证观察 DSM 资源与容器日志。
 用户截图确认NAS内核不支持CPU CFS配额，群晖配置不设置cpus/cpu_quota/cpu_period，
 由宿主机正常调度CPU；内存限制与PowerSync进程内存上限保留。

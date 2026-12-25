@@ -7,11 +7,12 @@ import 'package:uuid/uuid.dart';
 
 /// Probe only: the app token is minted by the local test runner, not DSM login.
 class ProbeConnector extends PowerSyncBackendConnector {
-  ProbeConnector(this.api, this.token, this.datasetId);
+  ProbeConnector(this.api, this.token, this.datasetId, {this.appId = 'zheri'});
 
   final Uri api;
   final String token;
   final String datasetId;
+  final String appId;
   final http.Client _http = http.Client();
   final List<Map<String, dynamic>> outcomes = [];
   bool simulateLostResponse = false;
@@ -34,6 +35,7 @@ class ProbeConnector extends PowerSyncBackendConnector {
     request.headers.addAll({
       'Authorization': 'Bearer $token',
       'Content-Type': 'application/json',
+      'X-App-ID': appId,
     });
     if (body != null) request.body = jsonEncode(body);
     try {
@@ -75,12 +77,10 @@ class ProbeConnector extends PowerSyncBackendConnector {
       if (metadata['record_id'] != entry.id) {
         throw StateError('Queued mutation identity mismatch');
       }
-      mutations.add(metadata);
+      mutations.add({...metadata, 'entity_type': entry.table});
     }
     final result = await request(
-      mutations.first.containsKey('entity_type')
-          ? '/v2/sync/upload'
-          : '/v1/sync/upload',
+      '/v2/sync/upload',
       body: {
         'dataset_id': datasetId,
         'client_id': await database.getClientId(),
@@ -128,6 +128,7 @@ Future<void> saveExpense(
     );
     final mutationId = const Uuid().v4();
     final metadata = jsonEncode({
+      'entity_type': 'expenses',
       'mutation_id': mutationId,
       'record_id': id,
       'base_version': base,
