@@ -96,6 +96,7 @@ comments = sa.Table(
     sa.Column("id", sa.Text, primary_key=True),
     sa.Column("user_id", sa.Text, sa.ForeignKey("core.users.id"), nullable=False),
     sa.Column("game_slug", sa.Text, nullable=False),
+    sa.Column("mentions", sa.JSON, nullable=False, server_default="[]"),
     sa.Column("author_name", sa.Text, nullable=False),
     sa.Column("body", sa.Text, nullable=False),
     sa.Column("parent_id", sa.Text, sa.ForeignKey(f"{SCHEMA}.comments.id")),

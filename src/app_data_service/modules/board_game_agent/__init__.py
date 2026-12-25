@@ -22,7 +22,8 @@ definition = ApplicationDefinition(
     router_factory=build_router,
     cli_factory=register_commands,
     replication_tables=tuple(
-        f"board_game_agent.{table}" for table in (*PERSONAL, "public_changes")
+        f"board_game_agent.{table}"
+        for table in (*PERSONAL, "public_changes", "community_notifications")
     ),
     sync_streams={
         f"board_private_{table}": {
@@ -36,11 +37,18 @@ definition = ApplicationDefinition(
         for table in PERSONAL
     }
     | {
+        "board_private_notifications": {
+            "auto_subscribe": True,
+            "query": "SELECT id,comment_id,game_slug,kind,actor_name,excerpt,created_at,read_at "
+            "FROM board_game_agent.community_notifications "
+            "WHERE auth.parameter('app_id')='board_game_agent' "
+            "AND auth.parameter('sync_scope') IS NULL AND recipient_user_id=auth.user_id()",
+        },
         "board_public_changes": {
             "auto_subscribe": True,
             "query": "SELECT * FROM board_game_agent.public_changes "
             "WHERE auth.parameter('app_id')='board_game_agent' "
             "AND auth.parameter('sync_scope')='public'",
-        }
+        },
     },
 )

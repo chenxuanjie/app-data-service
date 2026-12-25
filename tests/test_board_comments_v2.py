@@ -3,6 +3,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
+import sqlalchemy as sa
 from PIL import Image
 from sqlalchemy.exc import DBAPIError
 from test_board_game_business import BASE, auth, login
@@ -585,3 +586,100 @@ def test_withdraw_latest_rating_and_reject_stale_cursor(media_env):
     assert stale.status_code == 409
     assert _cmd(client, alice, action="delete", game_slug=game, comment_id=cid).status_code == 200
     assert client.get(url, headers=GUEST).json()["ratings"]["count"] == 0
+
+
+def test_interactions_directory_location_and_inbox(media_env, db):
+    client, _ = media_env
+    alice, bob = login(client, "alice"), login(client, "bob")
+    base = BASE + "/community"
+    directory = base + "/players"
+
+    def players():
+        result = client.get(directory, headers=auth(alice))
+        assert result.status_code == 200, result.text
+        return result.json()["items"]
+
+    def inbox(user):
+        with user_transaction(db.runtime, user["user_id"], app_id="board_game_agent") as c:
+            return (
+                c.exec_driver_sql("SELECT * FROM board_game_agent.community_notifications")
+                .mappings()
+                .all()
+            )
+
+    def alias(name):
+        assert (
+            client.post(directory + "/me", headers=auth(bob), json={"nickname": name}).status_code
+            == 200
+        )
+
+    assert client.get(directory, headers=GUEST).status_code in (401, 403)
+    assert players() == []
+    alias("雪")
+    (player,) = players()
+    assert set(player) == {"nickname", "author_id"}
+    mention = dict(player, start=2)
+    game = "interactions"
+    root = "c" + uuid4().hex
+    reply = "c" + uuid4().hex
+
+    def send(user, action, cid, **kwargs):
+        res = _cmd(client, user, action=action, comment_id=cid, game_slug=game, **kwargs)
+        assert res.status_code == 200, res.text
+
+    send(bob, "publish", root, body="root")
+    send(bob, "publish", "c" + uuid4().hex, parent_id=root, body="my own reply")
+    send(alice, "vote", root, vote=1)
+    assert not inbox(bob)
+    send(alice, "publish", reply, parent_id=root, body="😀 @雪", mentions=[mention])
+    assert not inbox(alice)
+    (notice,) = inbox(bob)
+    assert notice["kind"] == "reply"
+
+    def mark(user):
+        return client.post(
+            base + "/notifications/read", headers=auth(user), json={"ids": [str(notice["id"])]}
+        ).json()["updated"]
+
+    assert mark(alice) == 0 and mark(bob) == 1 and mark(bob) == 0
+    send(alice, "edit", reply, body="😀 @雪 edited", mentions=[mention], is_spoiler=True)
+    (updated,) = inbox(bob)
+    assert updated["read_at"] and updated["excerpt"] == ""
+    page = client.get(f"{base}/comments/{game}/locate/{reply}", headers=auth(bob)).json()
+    assert page["root"]["author"] == "雪"
+    assert page["root"]["id"] == root and page["replies"][0]["mentions"] == [mention]
+    send(alice, "delete", reply)
+    assert not inbox(bob)
+    assert (
+        client.get(f"{base}/comments/{game}/locate/{reply}", headers=auth(bob)).status_code == 404
+    )
+    other = "c" + uuid4().hex
+    send(alice, "publish", other, body="original")
+    send(alice, "edit", other, body="😀 @雪", mentions=[mention])
+    assert inbox(bob)[0]["kind"] == "mention"
+    send(alice, "edit", other, body="removed")
+    assert not inbox(bob)
+    # Retain unread items indefinitely, prune expired reads on the next delivery.
+    send(alice, "publish", "c" + uuid4().hex, parent_id=root, body="past")
+    with db.admin.begin() as c:
+        c.execute(
+            sa.text("""
+          UPDATE board_game_agent.community_notifications SET read_at=now()-interval '91 days'
+          WHERE recipient_user_id=:user
+        """),
+            {"user": bob["user_id"]},
+        )
+    send(alice, "publish", "c" + uuid4().hex, parent_id=root, body="new")
+    assert [n["excerpt"] for n in inbox(bob)] == ["new"]
+    alias("")
+    assert not players()
+    bad = _cmd(
+        client,
+        alice,
+        action="edit",
+        comment_id=other,
+        game_slug=game,
+        body="😀 @雪",
+        mentions=[mention],
+    )
+    assert bad.status_code == 422

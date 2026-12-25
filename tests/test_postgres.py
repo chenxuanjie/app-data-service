@@ -36,9 +36,10 @@ def sqlstate(error):
 def test_real_postgres_migration_and_publication(db):
     report = inspect_database(db.urls["migrator"])
     assert report["postgres"].startswith("17.")
-    assert report["revision"] == "0031_comment_lifecycle"
+    assert report["revision"] == "0032_comment_interactions"
     assert report["wal_level"] == "logical"
     assert report["publication"] == [
+        "board_game_agent.community_notifications",
         "board_game_agent.conversations",
         "board_game_agent.favorites",
         "board_game_agent.messages",

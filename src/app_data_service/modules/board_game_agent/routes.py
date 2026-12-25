@@ -1,11 +1,12 @@
 """One board-game protocol for public resources, private sync and community."""
 
 from typing import Literal
+from uuid import UUID
 
 import sqlalchemy as sa
 from fastapi import HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from app_data_service.auth import SYNC_AUDIENCE
 from app_data_service.dependencies import (
@@ -27,6 +28,14 @@ from .tv_online import install as install_tv_online
 from .tv_pairing import install as install_tv_pairing
 
 PREFIX = "/v1/apps/board_game_agent"
+
+
+class DirectoryProfile(BaseModel):
+    nickname: str = Field(max_length=40)
+
+
+class ReadNotifications(BaseModel):
+    ids: list[UUID] = Field(min_length=1, max_length=500)
 
 
 def build_router(runtime):
@@ -146,6 +155,98 @@ def build_router(runtime):
         actor = identity(request, credentials, app_id).user_id if credentials else None
         with user_transaction(runtime.engine, actor or "public-reader", app_id=app_id) as c:
             return business.replies_feed(c, game, root_id, actor, cursor=cursor, limit=limit)
+
+    @router.get(PREFIX + "/community/players")
+    def players(
+        actor: Actor,
+        response: Response,
+        game: str = Query("", max_length=128),
+        root: str = Query("", max_length=40),
+        q: str = Query("", max_length=40),
+    ):
+        response.headers["Cache-Control"] = "no-store"
+        with user_transaction(runtime.engine, actor.user_id, app_id=actor.app_id) as c:
+            if "\x00" in q + game + root:
+                raise HTTPException(422, "invalid_search")
+            own = c.scalar(
+                sa.text("SELECT nickname FROM board_game_agent.players WHERE user_id=:actor"),
+                {"actor": actor.user_id},
+            )
+            rows = c.execute(
+                sa.text("""
+              SELECT p.author_id,p.nickname FROM board_game_agent.players p
+              LEFT JOIN (
+                SELECT user_id,bool_or(id=:root OR root_id=:root) AS in_thread
+                FROM board_game_agent.comments
+                WHERE game_slug=:game AND deleted_at IS NULL GROUP BY user_id
+              ) participants USING(user_id)
+              WHERE p.user_id<>:actor AND strpos(lower(p.nickname),lower(:q))>0
+              ORDER BY in_thread DESC NULLS LAST,p.nickname,p.author_id LIMIT 50
+            """),
+                {"actor": actor.user_id, "game": game, "root": root, "q": q.strip()},
+            )
+            return {"nickname": own, "items": [dict(r) for r in rows.mappings()]}
+
+    @router.post(PREFIX + "/community/players/me")
+    def directory_profile(actor: Actor, body: DirectoryProfile):
+        name = body.nickname.strip()
+        if not name.isprintable() or "@" in name:
+            raise HTTPException(422, "invalid_public_nickname")
+        with user_transaction(runtime.engine, actor.user_id, app_id=actor.app_id) as c:
+            if name:
+                c.execute(
+                    sa.text("""
+                  INSERT INTO board_game_agent.players(user_id,author_id,nickname)
+                  VALUES(:actor,:aid,:name)
+                  ON CONFLICT(user_id) DO UPDATE SET nickname=excluded.nickname
+                """),
+                    {
+                        "actor": actor.user_id,
+                        "aid": business.public_actor(actor.user_id),
+                        "name": name,
+                    },
+                )
+            else:
+                c.execute(
+                    sa.text("DELETE FROM board_game_agent.players WHERE user_id=:actor"),
+                    {"actor": actor.user_id},
+                )
+            return {"nickname": name or None}
+
+    @router.post(PREFIX + "/community/notifications/read")
+    def read_notifications(actor: Actor, body: ReadNotifications):
+        with user_transaction(runtime.engine, actor.user_id, app_id=actor.app_id) as c:
+            result = c.execute(
+                sa.text("""
+              UPDATE board_game_agent.community_notifications SET read_at=now()
+              WHERE recipient_user_id=:actor AND read_at IS NULL AND id=ANY(:ids)
+            """),
+                {"actor": actor.user_id, "ids": body.ids},
+            )
+            return {"updated": result.rowcount}
+
+    @router.get(PREFIX + "/community/comments/{game}/locate/{comment_id}")
+    def locate_comment(actor: Actor, response: Response, game: str, comment_id: str):
+        response.headers["Cache-Control"] = "no-store"
+        if not business.re_slug(game) or not business.COMMENT_ID_RE.fullmatch(comment_id):
+            raise HTTPException(404, "comment_unavailable")
+        with user_transaction(runtime.engine, actor.user_id, app_id=actor.app_id) as c:
+            row = c.execute(
+                sa.text("""
+              SELECT root_id,parent_id FROM board_game_agent.comments
+              WHERE id=:id AND game_slug=:game AND deleted_at IS NULL
+            """),
+                {"id": comment_id, "game": game},
+            ).one_or_none()
+            if row is None:
+                raise HTTPException(404, "comment_unavailable")
+            return business.replies_feed(
+                c,
+                game,
+                row.root_id or comment_id,
+                actor.user_id,
+                focus_ids=[comment_id, row.parent_id or comment_id],
+            )
 
     @router.post(PREFIX + "/community/commands")
     def command(body: business.CommunityCommand, actor: Actor):

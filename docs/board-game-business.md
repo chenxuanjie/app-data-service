@@ -18,13 +18,27 @@
 | GET/HEAD `/catalog/resources/{id}/content` | 匿名读取已发布的图片或文档，支持摘要及 Range |
 | POST `/sync/upload` | 登录，`dataset_id` 与类型化 mutations；记录 ID、字段和应用须匹配 |
 | GET `/community/comments/{game}` | 匿名可读，登录时附本人点赞状态；时间＋ID 游标分页 |
-| POST `/community/commands` | 登录，发布/删除/点赞的幂等命令；只可删除自己的评论 |
+| POST `/community/commands` | 登录，发布、编辑、删除和投票。编辑与删除需要作者身份 |
+| GET `/community/players` | 登录，按游戏 `game`、主楼 `root` 和昵称关键字 `q` 查询。返回本人的公开昵称和最多 50 位已开启发现的其他桌友，优先同楼、同游戏 |
+| POST `/community/players/me` | 登录，设置 `nickname`，最多 40 字符。空字符串退出目录 |
+| GET `/community/comments/{game}/locate/{comment_id}` | 登录，返回目标主楼、仍可见的父回复及目标回复，不依赖列表分页 |
+| POST `/community/notifications/read` | 登录，按 `ids` 幂等标记本人已读，每批 1 至 500 个 UUID |
 | GET `/community/statistics` | 公开汇总；登录时仅额外返回本人的选择，便于客户端避免重复计数 |
 | POST `/community/sync-credentials` | 匿名，5 分钟的公共 PowerSync 凭据，仅同步每游戏版本；不能用于私人读取或写入 |
 
 命令/修改 ID 在账号和应用内唯一。同 ID 同内容返回原回执，不同内容返回 409。私人普通记录按服务端接受顺序覆盖；偏好 `changed_fields` 合并明确修改的字段，避免离线旧默认值覆盖另一设备的修改。删除是墓碑。单请求最多 100 条且受 512 KiB 请求体、锁和语句超时约束；桌游客户端按单条有界记录上传。
 
 评论时间由服务器生成；每账号最新的带评分根评论参与平均分，删除该评论不会恢复旧评分。点赞表达目标开/关状态。公开响应不返回私人数据集、内部用户 ID 或凭据；含本人状态的响应禁止缓存。
+
+## 评论互动与个人同步
+
+迁移 `0032_comment_interactions` 新增可选桌友目录、评论提及和收件人通知。只有用户主动选择的昵称会出现在桌友目录中，开启后发布的新评论也使用该名称。关闭发现不会改写历史内容或阻止直接回复。
+
+发布和编辑可以携带 `mentions` 数组，最多 5 项。每项包含 `author_id`、`nickname` 和 `start`。偏移量按去除首尾空白后正文的 Unicode 码点计算，从零开始指向 `@`。服务端校验文本、目录身份和范围，保留编辑前已存在的昵称快照。普通文本不会自动提及。
+
+评论事务向直接父评论作者和新增提及对象发出提醒。同一评论和收件人唯一，回复优先，自己和投票不触发。编辑同步更新摘要，剧透摘要留空，移除提及或删除评论会撤销对应提醒。新提醒到达时清理该收件人已读超过 90 天的记录。
+
+先应用迁移再更新 PowerSync 配置。`board_private_notifications` 仅读取当前应用和收件人匹配的提醒，排除公共凭据，不下发内部用户 ID。通知不加入 `PERSONAL` 上传实体，已读只通过接口写入。使用 `tools/run_sync_probe.py --board-flutter <flutter路径>` 在隔离环境验证双设备、跨账号及公共流隔离。
 
 ## 资料发布入口（2026-10-27 更新）
 

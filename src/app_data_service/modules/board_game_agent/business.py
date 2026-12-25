@@ -234,7 +234,15 @@ def public_actor(identifier):
     return hashlib.sha256(f"board_game_agent.public.v1|{identifier}".encode()).hexdigest()
 
 
+class Mention(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    author_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    nickname: str = Field(min_length=1, max_length=40)
+    start: int = Field(ge=0, le=999)
+
+
 class CommunityCommand(Record):
+    mentions: list[Mention] = Field(default_factory=list, max_length=5)
     action: Literal["publish", "edit", "delete", "vote"]
     game_slug: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,127}$")
     comment_id: str = Field(pattern=r"^c[a-f0-9]{32}$")
@@ -256,13 +264,46 @@ class CommunityCommand(Record):
         return value
 
 
+def checked_mentions(connection, body, actor, previous=()):
+    if not body.mentions:
+        return []
+    existing = {(m["author_id"], m["nickname"]) for m in previous}
+    players = dict(
+        connection.execute(
+            sa.text(
+                "SELECT author_id,nickname FROM board_game_agent.players "
+                "WHERE author_id=ANY(:ids) AND user_id<>:actor"
+            ),
+            {"ids": [m.author_id for m in body.mentions], "actor": actor},
+        ).all()
+    )
+    text = body.body.strip()
+    end = 0
+    result = []
+    for mention in sorted(body.mentions, key=lambda m: m.start):
+        token = "@" + mention.nickname
+        if (
+            mention.start < end
+            or not text.startswith(token, mention.start)
+            or (
+                players.get(mention.author_id) != mention.nickname
+                and (mention.author_id, mention.nickname) not in existing
+            )
+        ):
+            raise HTTPException(422, "comment_mention_invalid")
+        end = mention.start + len(token)
+        result.append(mention.model_dump())
+    return result
+
+
 def community_command(connection, actor, body: CommunityCommand):
     def apply():
-        target = (
-            connection.execute(sa.select(comments).where(comments.c.id == body.comment_id))
-            .mappings()
-            .one_or_none()
-        )
+        query = sa.select(comments).where(comments.c.id == body.comment_id)
+        target = connection.execute(query).mappings().one_or_none()
+        # The public read policy allows seeing others' comments, but only owners
+        # can lock them. Preserve the explicit not-owned error for other users.
+        if body.action in ("edit", "delete") and target and target["user_id"] == actor:
+            target = connection.execute(query.with_for_update()).mappings().one_or_none()
         now = datetime.now(UTC)
         if body.action == "publish":
             text = body.body.strip()
@@ -303,8 +344,14 @@ def community_command(connection, actor, body: CommunityCommand):
                 .join(Dataset, preferences.c.dataset_id == Dataset.id)
                 .where(Dataset.owner_id == actor, preferences.c.deleted_at.is_(None))
             )
-            name = nickname or connection.scalar(
-                sa.select(User.display_name).where(User.id == actor)
+            alias = connection.scalar(
+                sa.text("SELECT nickname FROM board_game_agent.players WHERE user_id=:actor"),
+                {"actor": actor},
+            )
+            name = (
+                alias
+                or nickname
+                or connection.scalar(sa.select(User.display_name).where(User.id == actor))
             )
             connection.execute(
                 comments.insert().values(
@@ -313,6 +360,7 @@ def community_command(connection, actor, body: CommunityCommand):
                     game_slug=body.game_slug,
                     author_name=(name or "玩家")[:80],
                     body=text,
+                    mentions=checked_mentions(connection, body, actor),
                     rating=body.rating,
                     parent_id=body.parent_id,
                     root_id=(parent["root_id"] or parent["id"]) if parent else None,
@@ -355,7 +403,12 @@ def community_command(connection, actor, body: CommunityCommand):
             connection.execute(
                 comments.update()
                 .where(comments.c.id == body.comment_id)
-                .values(body=text, is_spoiler=body.is_spoiler, edited_at=now)
+                .values(
+                    body=text,
+                    mentions=checked_mentions(connection, body, actor, target["mentions"]),
+                    is_spoiler=body.is_spoiler,
+                    edited_at=now,
+                )
             )
         elif body.action == "delete":
             if target is None or target["game_slug"] != body.game_slug:
@@ -372,6 +425,7 @@ def community_command(connection, actor, body: CommunityCommand):
                     .values(
                         deleted_at=now,
                         body="",
+                        mentions=[],
                         rating_withdrawn=target["rating"] is not None,
                         rating=None,
                         media_count=0,
@@ -393,7 +447,10 @@ def community_command(connection, actor, body: CommunityCommand):
             )
         return {"id": body.id, "status": "applied"}
 
-    return receipt(connection, actor, body.id, body.model_dump(), apply)
+    payload = body.model_dump()
+    if not body.mentions:
+        payload.pop("mentions")  # Preserve the receipt fingerprint for pre-upgrade queues.
+    return receipt(connection, actor, body.id, payload, apply)
 
 
 def _encode_cursor(values: list) -> str:
@@ -497,6 +554,7 @@ def _serialize_comment(
         "game_slug": row["game_slug"],
         "author": "" if deleted else row["author_name"],
         "text": "" if deleted else row["body"],
+        "mentions": [] if deleted else row["mentions"],
         "rating": None if deleted else row["rating"],
         "parent_id": row["parent_id"],
         "root_id": row["root_id"],
@@ -836,6 +894,7 @@ def replies_feed(
     root_id: str,
     actor: str | None,
     *,
+    focus_ids: list[str] | None = None,
     cursor: str | None = None,
     limit: int = 20,
 ):
@@ -863,6 +922,8 @@ def replies_feed(
     total_count = int(
         connection.scalar(sa.select(sa.func.count()).select_from(comments).where(*predicates)) or 0
     )
+    if focus_ids is not None:
+        predicates.append(comments.c.id.in_(focus_ids))
     if cursor:
         parts = _decode_cursor(cursor, 2)
         try:
