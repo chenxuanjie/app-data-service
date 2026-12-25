@@ -174,10 +174,10 @@ def test_community_actor_ownership_replay_and_ratings(authenticated):
             b,
             {
                 "id": str(uuid4()),
-                "action": "like",
+                "action": "vote",
                 "game_slug": game,
                 "comment_id": identifier,
-                "active": True,
+                "vote": 1,
             },
         ).status_code
         == 200

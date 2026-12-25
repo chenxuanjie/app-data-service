@@ -1,5 +1,7 @@
 """One board-game protocol for public resources, private sync and community."""
 
+from typing import Literal
+
 import sqlalchemy as sa
 from fastapi import HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
@@ -18,6 +20,7 @@ from app_data_service.store import user_transaction
 from . import business
 from .agent_http import AgentService
 from .catalog_routes import install as install_catalog
+from .community_media import install as install_community_media
 from .loomex import install_model_discovery
 from .rule_search_routes import install as install_rule_search
 from .tv_online import install as install_tv_online
@@ -34,6 +37,7 @@ def build_router(runtime):
     install_model_discovery(router, agent_path + "/models")
     agent.install(router, agent_path)
     install_catalog(router, runtime)
+    install_community_media(router, runtime)
     install_rule_search(router, runtime)
     install_tv_pairing(router, runtime)
     install_tv_online(router, runtime)
@@ -101,15 +105,47 @@ def build_router(runtime):
         response: Response,
         app_id: Application,
         credentials: Credential,
-        cursor: str | None = Query(default=None, max_length=300),
-        limit: int = Query(default=100, ge=1, le=200),
+        sort: Literal["hot", "latest"] = Query(default="hot"),
+        filter: Literal["all", "photos", "high", "low"] = Query(default="all"),
+        rating_min: int | None = Query(default=None, ge=1, le=10),
+        rating_max: int | None = Query(default=None, ge=1, le=10),
+        cursor: str | None = Query(default=None, max_length=400),
+        limit: int = Query(default=20, ge=1, le=100),
     ):
         response.headers["Cache-Control"] = "no-store"
         if not business.re_slug(game):
             raise HTTPException(404, "game_unavailable")
         actor = identity(request, credentials, app_id).user_id if credentials else None
         with user_transaction(runtime.engine, actor or "public-reader", app_id=app_id) as c:
-            return business.feed(c, game, actor, cursor=cursor, limit=limit)
+            return business.feed(
+                c,
+                game,
+                actor,
+                sort=sort,
+                filter_by=filter,
+                rating_min=rating_min,
+                rating_max=rating_max,
+                cursor=cursor,
+                limit=limit,
+            )
+
+    @router.get(PREFIX + "/community/comments/{game}/{root_id}/replies")
+    def comment_replies(
+        game: str,
+        root_id: str,
+        request: Request,
+        response: Response,
+        app_id: Application,
+        credentials: Credential,
+        cursor: str | None = Query(default=None, max_length=400),
+        limit: int = Query(default=20, ge=1, le=50),
+    ):
+        response.headers["Cache-Control"] = "no-store"
+        if not business.re_slug(game):
+            raise HTTPException(404, "game_unavailable")
+        actor = identity(request, credentials, app_id).user_id if credentials else None
+        with user_transaction(runtime.engine, actor or "public-reader", app_id=app_id) as c:
+            return business.replies_feed(c, game, root_id, actor, cursor=cursor, limit=limit)
 
     @router.post(PREFIX + "/community/commands")
     def command(body: business.CommunityCommand, actor: Actor):

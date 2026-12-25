@@ -104,6 +104,11 @@ comments = sa.Table(
     sa.Column(
         "created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
     ),
+    sa.Column("edited_at", sa.DateTime(timezone=True)),
+    sa.Column("rating_withdrawn", sa.Boolean, nullable=False, server_default=sa.false()),
+    sa.Column("is_spoiler", sa.Boolean, nullable=False, server_default=sa.false()),
+    sa.Column("pinned_at", sa.DateTime(timezone=True)),
+    sa.Column("media_count", sa.SmallInteger, nullable=False, server_default="0"),
     sa.Column("deleted_at", sa.DateTime(timezone=True)),
     schema=SCHEMA,
 )
@@ -112,7 +117,33 @@ likes = sa.Table(
     Base.metadata,
     sa.Column("comment_id", sa.Text, sa.ForeignKey(f"{SCHEMA}.comments.id"), primary_key=True),
     sa.Column("user_id", sa.Text, sa.ForeignKey("core.users.id"), primary_key=True),
-    sa.Column("active", sa.Boolean, nullable=False),
+    sa.Column("vote", sa.SmallInteger, nullable=False, server_default="0"),
+    schema=SCHEMA,
+)
+community_media = sa.Table(
+    "community_media",
+    Base.metadata,
+    sa.Column("id", sa.Text, primary_key=True),
+    sa.Column("user_id", sa.Text, sa.ForeignKey("core.users.id"), nullable=False),
+    sa.Column("sha256", sa.Text, nullable=False),
+    sa.Column("storage_key", sa.Text, nullable=False),
+    sa.Column("thumb_key", sa.Text, nullable=False),
+    sa.Column("mime_type", sa.Text, nullable=False),
+    sa.Column("width", sa.Integer, nullable=False),
+    sa.Column("height", sa.Integer, nullable=False),
+    sa.Column("size_bytes", sa.Integer, nullable=False),
+    sa.Column(
+        "created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
+    ),
+    sa.Column("attached_at", sa.DateTime(timezone=True)),
+    schema=SCHEMA,
+)
+comment_media = sa.Table(
+    "comment_media",
+    Base.metadata,
+    sa.Column("comment_id", sa.Text, sa.ForeignKey(f"{SCHEMA}.comments.id"), primary_key=True),
+    sa.Column("media_id", sa.Text, sa.ForeignKey(f"{SCHEMA}.community_media.id"), nullable=False),
+    sa.Column("position", sa.SmallInteger, primary_key=True),
     schema=SCHEMA,
 )
 receipts = sa.Table(

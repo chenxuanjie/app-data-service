@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 
 assert os.getuid() == 10001 and os.getgid() == 10001, (os.getuid(), os.getgid())
-for data_dir in ("/data/board-library", "/data/app-releases"):
+for data_dir in ("/data/board-library", "/data/app-releases", "/data/community-media"):
     path = Path(data_dir)
     assert path.is_dir() and os.access(path, os.R_OK | os.W_OK | os.X_OK), data_dir
 
@@ -38,13 +38,17 @@ import psycopg
 import uvicorn
 from alembic.config import Config
 from alembic.script import ScriptDirectory
+from PIL import features as pil_features
 
 import app_data_service.api
 import app_data_service.cli
+import app_data_service.modules.board_game_agent.community_media
 import app_data_service.modules.board_game_agent.library_v2_import
 import app_data_service.modules.board_game_agent.rule_agent
 import app_data_service.modules.board_game_agent.rule_search
 from app_data_service.modules.registry import installed_applications
+
+assert pil_features.check("webp"), "Pillow WebP codec missing"
 
 definitions = installed_applications().definitions
 assert definitions, "No applications registered"

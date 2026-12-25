@@ -15,7 +15,20 @@ from sqlalchemy.dialects.postgresql import distinct_on, insert
 from app_data_service.models import Dataset, User
 from app_data_service.mutation_receipts import apply_once
 
-from .models import PERSONAL, comments, likes, preferences, receipts
+from .community_media import MEDIA_ID_RE, media_urls
+from .models import (
+    PERSONAL,
+    comment_media,
+    comments,
+    community_media,
+    likes,
+    preferences,
+    public_changes,
+    receipts,
+)
+
+EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
+COMMENT_ID_RE = re.compile(r"^c[a-f0-9]{32}$")
 
 
 def re_slug(value):
@@ -222,25 +235,41 @@ def public_actor(identifier):
 
 
 class CommunityCommand(Record):
-    action: Literal["publish", "delete", "like"]
+    action: Literal["publish", "edit", "delete", "vote"]
     game_slug: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,127}$")
     comment_id: str = Field(pattern=r"^c[a-f0-9]{32}$")
     body: str = Field(default="", max_length=1000)
     rating: int | None = Field(default=None, ge=1, le=10)
     parent_id: str | None = Field(default=None, pattern=r"^c[a-f0-9]{32}$")
-    active: bool = False
+    media_ids: list[str] = Field(default_factory=list, max_length=9)
+    is_spoiler: bool = False
+    vote: Literal[-1, 0, 1] = 0
+
+    @field_validator("media_ids")
+    @classmethod
+    def valid_media_ids(cls, value: list[str]) -> list[str]:
+        if len(set(value)) != len(value):
+            raise ValueError("Duplicate media IDs are not allowed")
+        for media_id in value:
+            if not isinstance(media_id, str) or not MEDIA_ID_RE.fullmatch(media_id):
+                raise ValueError("Invalid media ID")
+        return value
 
 
-def community_command(connection, actor, body):
+def community_command(connection, actor, body: CommunityCommand):
     def apply():
         target = (
             connection.execute(sa.select(comments).where(comments.c.id == body.comment_id))
             .mappings()
             .one_or_none()
         )
+        now = datetime.now(UTC)
         if body.action == "publish":
-            if target or not body.body.strip():
-                raise HTTPException(409 if target else 422, "comment_rejected")
+            text = body.body.strip()
+            if target is not None:
+                raise HTTPException(409, "comment_rejected")
+            if not text and not body.media_ids:
+                raise HTTPException(422, "comment_rejected")
             parent = None
             if body.parent_id:
                 parent = (
@@ -248,13 +277,27 @@ def community_command(connection, actor, body):
                     .mappings()
                     .one_or_none()
                 )
-                if (
-                    parent is None
-                    or parent["deleted_at"]
-                    or parent["game_slug"] != body.game_slug
-                    or body.rating is not None
-                ):
+                if parent is None or parent["deleted_at"] or parent["game_slug"] != body.game_slug:
                     raise HTTPException(409, "comment_parent_unavailable")
+                if body.rating is not None:
+                    raise HTTPException(422, "comment_rating_not_allowed")
+            if body.media_ids:
+                owned_media = (
+                    connection.execute(
+                        sa.select(community_media.c.id, community_media.c.attached_at)
+                        .where(
+                            community_media.c.id.in_(body.media_ids),
+                            community_media.c.user_id == actor,
+                        )
+                        .with_for_update()
+                    )
+                    .mappings()
+                    .all()
+                )
+                if len(owned_media) != len(body.media_ids) or any(
+                    row["attached_at"] is not None for row in owned_media
+                ):
+                    raise HTTPException(409, "comment_media_unavailable")
             nickname = connection.scalar(
                 sa.select(preferences.c.nickname)
                 .join(Dataset, preferences.c.dataset_id == Dataset.id)
@@ -269,98 +312,222 @@ def community_command(connection, actor, body):
                     user_id=actor,
                     game_slug=body.game_slug,
                     author_name=(name or "玩家")[:80],
-                    body=body.body.strip(),
+                    body=text,
                     rating=body.rating,
                     parent_id=body.parent_id,
                     root_id=(parent["root_id"] or parent["id"]) if parent else None,
+                    is_spoiler=body.is_spoiler,
+                    media_count=len(body.media_ids),
                 )
             )
-        else:
+            if body.media_ids:
+                connection.execute(
+                    comment_media.insert(),
+                    [
+                        {"comment_id": body.comment_id, "media_id": media_id, "position": index}
+                        for index, media_id in enumerate(body.media_ids)
+                    ],
+                )
+                connection.execute(
+                    community_media.update()
+                    .where(
+                        community_media.c.id.in_(body.media_ids),
+                        community_media.c.user_id == actor,
+                    )
+                    .values(attached_at=now)
+                )
+        elif body.action == "edit":
             if target is None or target["game_slug"] != body.game_slug:
                 raise HTTPException(404, "comment_unavailable")
-            if body.action == "delete":
-                if target["user_id"] != actor:
-                    raise HTTPException(403, "comment_not_owned")
+            if target["user_id"] != actor:
+                raise HTTPException(403, "comment_not_owned")
+            if target["deleted_at"] is not None:
+                raise HTTPException(409, "comment_deleted")
+            if body.rating is not None:
+                raise HTTPException(422, "comment_rating_locked")
+            if body.media_ids:
+                raise HTTPException(422, "comment_media_locked")
+            if body.parent_id is not None:
+                raise HTTPException(422, "comment_edit_invalid")
+            text = body.body.strip()
+            if not text and target["media_count"] == 0:
+                raise HTTPException(422, "comment_rejected")
+            connection.execute(
+                comments.update()
+                .where(comments.c.id == body.comment_id)
+                .values(body=text, is_spoiler=body.is_spoiler, edited_at=now)
+            )
+        elif body.action == "delete":
+            if target is None or target["game_slug"] != body.game_slug:
+                raise HTTPException(404, "comment_unavailable")
+            if target["user_id"] != actor:
+                raise HTTPException(403, "comment_not_owned")
+            if target["deleted_at"] is None:
+                connection.execute(
+                    comment_media.delete().where(comment_media.c.comment_id == body.comment_id)
+                )
                 connection.execute(
                     comments.update()
                     .where(comments.c.id == body.comment_id)
-                    .values(deleted_at=datetime.now(UTC))
-                )
-            elif target["deleted_at"]:
-                raise HTTPException(409, "comment_deleted")
-            else:
-                values = dict(comment_id=body.comment_id, user_id=actor, active=body.active)
-                connection.execute(
-                    insert(likes)
-                    .values(**values)
-                    .on_conflict_do_update(
-                        index_elements=[likes.c.comment_id, likes.c.user_id],
-                        set_={"active": body.active},
+                    .values(
+                        deleted_at=now,
+                        body="",
+                        rating_withdrawn=target["rating"] is not None,
+                        rating=None,
+                        media_count=0,
+                        is_spoiler=False,
                     )
                 )
+        else:
+            if target is None or target["game_slug"] != body.game_slug:
+                raise HTTPException(404, "comment_unavailable")
+            if target["deleted_at"] is not None:
+                raise HTTPException(409, "comment_deleted")
+            connection.execute(
+                insert(likes)
+                .values(comment_id=body.comment_id, user_id=actor, vote=body.vote)
+                .on_conflict_do_update(
+                    index_elements=[likes.c.comment_id, likes.c.user_id],
+                    set_={"vote": body.vote},
+                )
+            )
         return {"id": body.id, "status": "applied"}
 
     return receipt(connection, actor, body.id, body.model_dump(), apply)
 
 
-def feed(connection, game, actor, *, cursor=None, limit=100):
-    predicate = [comments.c.game_slug == game]
-    if cursor:
-        try:
-            stamp, identifier = json.loads(base64.urlsafe_b64decode(cursor))
-            date = datetime.fromisoformat(stamp)
-            if not date.tzinfo or not re.fullmatch(r"c[a-f0-9]{32}", identifier):
-                raise ValueError()
-            predicate.append(sa.tuple_(comments.c.created_at, comments.c.id) < (date, identifier))
-        except (ValueError, TypeError, KeyError) as error:
-            raise HTTPException(422, "comment_cursor_invalid") from error
+def _encode_cursor(values: list) -> str:
+    return base64.urlsafe_b64encode(json.dumps(values, separators=(",", ":")).encode()).decode()
+
+
+def _decode_cursor(value: str, expected_len: int) -> list:
+    try:
+        decoded = json.loads(base64.urlsafe_b64decode(value))
+        if not isinstance(decoded, list) or len(decoded) != expected_len:
+            raise ValueError()
+        return decoded
+    except (ValueError, TypeError) as error:
+        raise HTTPException(422, "comment_cursor_invalid") from error
+
+
+def _load_media_map(connection, comment_ids: list[str]) -> dict[str, list[dict]]:
+    if not comment_ids:
+        return {}
     rows = (
         connection.execute(
-            sa.select(comments)
-            .where(*predicate)
-            .order_by(comments.c.created_at.desc(), comments.c.id.desc())
-            .limit(limit + 1)
+            sa.select(
+                comment_media.c.comment_id,
+                community_media.c.id,
+                community_media.c.width,
+                community_media.c.height,
+                community_media.c.mime_type,
+            )
+            .select_from(
+                comment_media.join(
+                    community_media, community_media.c.id == comment_media.c.media_id
+                )
+            )
+            .where(comment_media.c.comment_id.in_(comment_ids))
+            .order_by(comment_media.c.comment_id, comment_media.c.position.asc())
         )
         .mappings()
         .all()
     )
-    more = len(rows) > limit
-    rows = rows[:limit]
-    counts = dict(
+    grouped: dict[str, list[dict]] = {}
+    for row in rows:
+        grouped.setdefault(row["comment_id"], []).append(
+            {
+                "id": row["id"],
+                "width": row["width"],
+                "height": row["height"],
+                "mime_type": row["mime_type"],
+                **media_urls(row["id"]),
+            }
+        )
+    return grouped
+
+
+def _load_my_votes(connection, actor: str | None, comment_ids: list[str]) -> dict[str, int]:
+    if not actor or not comment_ids:
+        return {}
+    return dict(
         connection.execute(
-            sa.text("SELECT comment_id,n FROM board_game_agent.like_counts(:game)"), {"game": game}
+            sa.select(likes.c.comment_id, likes.c.vote).where(
+                likes.c.user_id == actor,
+                likes.c.comment_id.in_(comment_ids),
+            )
         ).all()
     )
-    mine = (
-        set(
-            connection.execute(
-                sa.select(likes.c.comment_id).where(likes.c.user_id == actor, likes.c.active)
-            ).scalars()
-        )
-        if actor
-        else set()
-    )
-    entries = [
-        dict(
-            id=r["id"],
-            author_id=public_actor(r["user_id"]),
-            game_slug=r["game_slug"],
-            author=r["author_name"],
-            text="" if r["deleted_at"] else r["body"],
-            rating=r["rating"],
-            parent_id=r["parent_id"],
-            root_id=r["root_id"],
-            created_at=r["created_at"],
-            deleted=r["deleted_at"] is not None,
-            likes=counts.get(r["id"], 0),
-            liked_by_me=r["id"] in mine,
-        )
+
+
+def _load_parent_authors(connection, rows: list) -> dict[str, str | None]:
+    parent_ids = {
+        r["parent_id"]
         for r in rows
-    ]
+        if r["parent_id"] is not None and r["parent_id"] != r["root_id"]
+    }
+    if not parent_ids:
+        return {}
+    parents = (
+        connection.execute(
+            sa.select(comments.c.id, comments.c.author_name, comments.c.deleted_at).where(
+                comments.c.id.in_(parent_ids)
+            )
+        )
+        .mappings()
+        .all()
+    )
+    return {p["id"]: (None if p["deleted_at"] is not None else p["author_name"]) for p in parents}
+
+
+def _serialize_comment(
+    row,
+    *,
+    like_count: int,
+    my_vote: int,
+    media: list[dict],
+    parent_author: str | None = None,
+    reply_count: int | None = None,
+    preview_replies: list[dict] | None = None,
+) -> dict:
+    deleted = row["deleted_at"] is not None
+    entry = {
+        "id": row["id"],
+        "author_id": public_actor(row["user_id"]),
+        "game_slug": row["game_slug"],
+        "author": "" if deleted else row["author_name"],
+        "text": "" if deleted else row["body"],
+        "rating": None if deleted else row["rating"],
+        "parent_id": row["parent_id"],
+        "root_id": row["root_id"],
+        "created_at": row["created_at"],
+        "edited_at": None if deleted else row["edited_at"],
+        "is_spoiler": False if deleted else bool(row["is_spoiler"]),
+        "pinned_at": None if deleted else row["pinned_at"],
+        "deleted": deleted,
+        "likes": 0 if deleted else int(like_count),
+        "my_vote": 0 if deleted else int(my_vote),
+        "liked_by_me": False if deleted else my_vote == 1,
+        "media": [] if deleted else media,
+    }
+    if row["root_id"] is not None:
+        entry["parent_author"] = parent_author
+    if reply_count is not None:
+        entry["reply_count"] = reply_count
+    if preview_replies is not None:
+        entry["preview_replies"] = preview_replies
+    return entry
+
+
+def _game_ratings(connection, game: str) -> dict:
     heads = (
         sa.select(comments.c.user_id, comments.c.rating, comments.c.deleted_at)
         .ext(distinct_on(comments.c.user_id))
-        .where(comments.c.game_slug == game, comments.c.rating.is_not(None))
+        .where(
+            comments.c.game_slug == game,
+            comments.c.root_id.is_(None),
+            sa.or_(comments.c.rating.is_not(None), comments.c.rating_withdrawn),
+        )
         .order_by(comments.c.user_id, comments.c.created_at.desc(), comments.c.id.desc())
         .subquery()
     )
@@ -373,15 +540,395 @@ def feed(connection, game, actor, *, cursor=None, limit=100):
     )
     count = sum(distribution.values())
     return {
+        "count": count,
+        "average": sum(k * v for k, v in distribution.items()) / count if count else None,
+        "distribution": {str(i): distribution.get(i, 0) for i in range(1, 11)},
+    }
+
+
+def feed(
+    connection,
+    game: str,
+    actor: str | None,
+    *,
+    sort: Literal["hot", "latest"] = "hot",
+    filter_by: Literal["all", "photos", "high", "low"] = "all",
+    rating_min: int | None = None,
+    rating_max: int | None = None,
+    cursor: str | None = None,
+    limit: int = 20,
+):
+    if rating_min is not None and rating_max is not None and rating_min > rating_max:
+        raise HTTPException(422, "comment_filter_invalid")
+
+    version = (
+        connection.scalar(
+            sa.select(public_changes.c.comments_version).where(public_changes.c.id == game)
+        )
+        or 0
+    )
+    fingerprint = hashlib.sha256(
+        repr((game, sort, filter_by, rating_min, rating_max)).encode()
+    ).hexdigest()[:16]
+
+    reply_alias = comments.alias("live_reply")
+    has_live_replies = sa.exists(
+        sa.select(1).where(
+            reply_alias.c.game_slug == game,
+            reply_alias.c.root_id == comments.c.id,
+            reply_alias.c.deleted_at.is_(None),
+        )
+    )
+
+    base_predicates = [comments.c.game_slug == game, comments.c.root_id.is_(None)]
+    filtered = filter_by != "all" or rating_min is not None or rating_max is not None
+    if filtered:
+        base_predicates.append(comments.c.deleted_at.is_(None))
+        if filter_by == "photos":
+            base_predicates.append(comments.c.media_count > 0)
+        elif filter_by == "high":
+            base_predicates.append(comments.c.rating >= 8)
+        elif filter_by == "low":
+            base_predicates.append(comments.c.rating <= 6)
+        if rating_min is not None:
+            base_predicates.append(comments.c.rating >= rating_min)
+        if rating_max is not None:
+            base_predicates.append(comments.c.rating <= rating_max)
+    else:
+        base_predicates.append(sa.or_(comments.c.deleted_at.is_(None), has_live_replies))
+
+    total_count = int(
+        connection.scalar(
+            sa.select(sa.func.count())
+            .select_from(comments)
+            .where(*base_predicates, comments.c.deleted_at.is_(None))
+        )
+        or 0
+    )
+
+    lc = (
+        sa.func.board_game_agent.like_counts(game)
+        .table_valued("comment_id", "n", joins_implicitly=False)
+        .alias("lc")
+    )
+    like_count_expr = sa.cast(sa.func.coalesce(lc.c.n, 0), sa.BigInteger)
+    is_pinned_expr = comments.c.pinned_at.is_not(None)
+    pinned_ts_expr = sa.func.coalesce(comments.c.pinned_at, EPOCH_UTC)
+
+    predicates = list(base_predicates)
+    if cursor:
+        expected = 7 if sort == "hot" else 6
+        parts = _decode_cursor(cursor, expected)
+        try:
+            if parts[0] != fingerprint or not isinstance(parts[1], bool):
+                raise ValueError()
+            if parts[-1] != version:
+                raise HTTPException(409, "comment_page_changed")
+            pinned_flag = parts[1]
+            pinned_ts = datetime.fromisoformat(parts[2])
+            if not pinned_ts.tzinfo:
+                raise ValueError()
+            if sort == "hot":
+                if type(parts[3]) is not int or parts[3] < 0:
+                    raise ValueError()
+                cursor_likes = parts[3]
+                created_ts = datetime.fromisoformat(parts[4])
+                identifier = parts[5]
+                if not created_ts.tzinfo or not COMMENT_ID_RE.fullmatch(str(identifier)):
+                    raise ValueError()
+                predicates.append(
+                    sa.tuple_(
+                        is_pinned_expr,
+                        pinned_ts_expr,
+                        like_count_expr,
+                        comments.c.created_at,
+                        comments.c.id,
+                    )
+                    < (pinned_flag, pinned_ts, cursor_likes, created_ts, identifier)
+                )
+            else:
+                created_ts = datetime.fromisoformat(parts[3])
+                identifier = parts[4]
+                if not created_ts.tzinfo or not COMMENT_ID_RE.fullmatch(str(identifier)):
+                    raise ValueError()
+                predicates.append(
+                    sa.tuple_(
+                        is_pinned_expr,
+                        pinned_ts_expr,
+                        comments.c.created_at,
+                        comments.c.id,
+                    )
+                    < (pinned_flag, pinned_ts, created_ts, identifier)
+                )
+        except (ValueError, TypeError) as error:
+            raise HTTPException(422, "comment_cursor_invalid") from error
+
+    order_by = (
+        (
+            is_pinned_expr.desc(),
+            pinned_ts_expr.desc(),
+            like_count_expr.desc(),
+            comments.c.created_at.desc(),
+            comments.c.id.desc(),
+        )
+        if sort == "hot"
+        else (
+            is_pinned_expr.desc(),
+            pinned_ts_expr.desc(),
+            comments.c.created_at.desc(),
+            comments.c.id.desc(),
+        )
+    )
+
+    rows = (
+        connection.execute(
+            sa.select(comments, like_count_expr.label("like_count"))
+            .select_from(comments.outerjoin(lc, lc.c.comment_id == comments.c.id))
+            .where(*predicates)
+            .order_by(*order_by)
+            .limit(limit + 1)
+        )
+        .mappings()
+        .all()
+    )
+    more = len(rows) > limit
+    rows = rows[:limit]
+    root_ids = [r["id"] for r in rows]
+
+    reply_counts: dict[str, int] = {}
+    preview_rows: list = []
+    if root_ids:
+        reply_counts = dict(
+            connection.execute(
+                sa.select(comments.c.root_id, sa.func.count())
+                .where(
+                    comments.c.game_slug == game,
+                    comments.c.root_id.in_(root_ids),
+                    comments.c.deleted_at.is_(None),
+                )
+                .group_by(comments.c.root_id)
+            ).all()
+        )
+        ranked = (
+            sa.select(
+                comments,
+                sa.func.row_number()
+                .over(
+                    partition_by=comments.c.root_id,
+                    order_by=(comments.c.created_at.asc(), comments.c.id.asc()),
+                )
+                .label("rn"),
+            )
+            .where(
+                comments.c.game_slug == game,
+                comments.c.root_id.in_(root_ids),
+                comments.c.deleted_at.is_(None),
+            )
+            .subquery()
+        )
+        preview_rows = (
+            connection.execute(
+                sa.select(ranked)
+                .where(ranked.c.rn <= 2)
+                .order_by(ranked.c.root_id, ranked.c.created_at.asc(), ranked.c.id.asc())
+            )
+            .mappings()
+            .all()
+        )
+
+    all_ids = root_ids + [r["id"] for r in preview_rows]
+    preview_like_counts: dict[str, int] = {}
+    if preview_rows:
+        preview_like_counts = dict(
+            connection.execute(
+                sa.text(
+                    "SELECT comment_id, n FROM board_game_agent.like_counts(:game) "
+                    "WHERE comment_id = ANY(:ids)"
+                ),
+                {"game": game, "ids": [r["id"] for r in preview_rows]},
+            ).all()
+        )
+    media_map = _load_media_map(connection, all_ids)
+    my_votes = _load_my_votes(connection, actor, all_ids)
+    parent_authors = _load_parent_authors(connection, preview_rows)
+
+    previews_by_root: dict[str, list[dict]] = {}
+    for reply in preview_rows:
+        previews_by_root.setdefault(reply["root_id"], []).append(
+            _serialize_comment(
+                reply,
+                like_count=preview_like_counts.get(reply["id"], 0),
+                my_vote=my_votes.get(reply["id"], 0),
+                media=media_map.get(reply["id"], []),
+                parent_author=parent_authors.get(reply["parent_id"]),
+            )
+        )
+
+    entries = [
+        _serialize_comment(
+            row,
+            like_count=row["like_count"],
+            my_vote=my_votes.get(row["id"], 0),
+            media=media_map.get(row["id"], []),
+            reply_count=int(reply_counts.get(row["id"], 0)),
+            preview_replies=previews_by_root.get(row["id"], []),
+        )
+        for row in rows
+    ]
+
+    next_cursor = None
+    if more and rows:
+        last = rows[-1]
+        pinned_flag = last["pinned_at"] is not None
+        pinned_iso = (last["pinned_at"] or EPOCH_UTC).isoformat()
+        if sort == "hot":
+            next_cursor = _encode_cursor(
+                [
+                    fingerprint,
+                    pinned_flag,
+                    pinned_iso,
+                    int(last["like_count"]),
+                    last["created_at"].isoformat(),
+                    last["id"],
+                    version,
+                ]
+            )
+        else:
+            next_cursor = _encode_cursor(
+                [
+                    fingerprint,
+                    pinned_flag,
+                    pinned_iso,
+                    last["created_at"].isoformat(),
+                    last["id"],
+                    version,
+                ]
+            )
+
+    my_root_comment_id = (
+        connection.scalar(
+            sa.select(comments.c.id)
+            .where(
+                comments.c.game_slug == game,
+                comments.c.root_id.is_(None),
+                comments.c.user_id == actor,
+                comments.c.deleted_at.is_(None),
+            )
+            .order_by(comments.c.created_at.desc(), comments.c.id.desc())
+            .limit(1)
+        )
+        if actor
+        else None
+    )
+
+    return {
         "comments": entries,
-        "ratings": {
-            "count": count,
-            "average": sum(k * v for k, v in distribution.items()) / count if count else None,
-            "distribution": {str(i): distribution.get(i, 0) for i in range(1, 11)},
-        },
-        "next_cursor": base64.urlsafe_b64encode(
-            json.dumps([rows[-1]["created_at"].isoformat(), rows[-1]["id"]]).encode()
-        ).decode()
-        if more
-        else None,
+        "total_count": total_count,
+        "ratings": _game_ratings(connection, game),
+        "my_root_comment_id": my_root_comment_id,
+        "next_cursor": next_cursor,
+    }
+
+
+def replies_feed(
+    connection,
+    game: str,
+    root_id: str,
+    actor: str | None,
+    *,
+    cursor: str | None = None,
+    limit: int = 20,
+):
+    if not COMMENT_ID_RE.fullmatch(root_id):
+        raise HTTPException(404, "comment_unavailable")
+    root = (
+        connection.execute(
+            sa.select(comments).where(
+                comments.c.id == root_id,
+                comments.c.game_slug == game,
+                comments.c.root_id.is_(None),
+            )
+        )
+        .mappings()
+        .one_or_none()
+    )
+    if root is None:
+        raise HTTPException(404, "comment_unavailable")
+
+    predicates = [
+        comments.c.game_slug == game,
+        comments.c.root_id == root_id,
+        comments.c.deleted_at.is_(None),
+    ]
+    total_count = int(
+        connection.scalar(sa.select(sa.func.count()).select_from(comments).where(*predicates)) or 0
+    )
+    if cursor:
+        parts = _decode_cursor(cursor, 2)
+        try:
+            created_ts = datetime.fromisoformat(parts[0])
+            identifier = parts[1]
+            if not created_ts.tzinfo or not COMMENT_ID_RE.fullmatch(str(identifier)):
+                raise ValueError()
+            predicates.append(
+                sa.tuple_(comments.c.created_at, comments.c.id) > (created_ts, identifier)
+            )
+        except (ValueError, TypeError) as error:
+            raise HTTPException(422, "comment_cursor_invalid") from error
+
+    rows = (
+        connection.execute(
+            sa.select(comments)
+            .where(*predicates)
+            .order_by(comments.c.created_at.asc(), comments.c.id.asc())
+            .limit(limit + 1)
+        )
+        .mappings()
+        .all()
+    )
+    more = len(rows) > limit
+    rows = rows[:limit]
+
+    all_ids = [root_id, *[r["id"] for r in rows]]
+    like_map = dict(
+        connection.execute(
+            sa.text(
+                "SELECT comment_id, n FROM board_game_agent.like_counts(:game) "
+                "WHERE comment_id = ANY(:ids)"
+            ),
+            {"game": game, "ids": all_ids},
+        ).all()
+    )
+    media_map = _load_media_map(connection, all_ids)
+    my_votes = _load_my_votes(connection, actor, all_ids)
+    parent_authors = _load_parent_authors(connection, rows)
+
+    serialized_root = _serialize_comment(
+        root,
+        like_count=like_map.get(root_id, 0),
+        my_vote=my_votes.get(root_id, 0),
+        media=media_map.get(root_id, []),
+        reply_count=total_count,
+    )
+    serialized_replies = [
+        _serialize_comment(
+            row,
+            like_count=like_map.get(row["id"], 0),
+            my_vote=my_votes.get(row["id"], 0),
+            media=media_map.get(row["id"], []),
+            parent_author=parent_authors.get(row["parent_id"]),
+        )
+        for row in rows
+    ]
+    next_cursor = (
+        _encode_cursor([rows[-1]["created_at"].isoformat(), rows[-1]["id"]])
+        if more and rows
+        else None
+    )
+    return {
+        "root_id": root_id,
+        "root": serialized_root,
+        "total_count": total_count,
+        "replies": serialized_replies,
+        "next_cursor": next_cursor,
     }
