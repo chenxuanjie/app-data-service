@@ -20,8 +20,8 @@ RUN python -m pip install --no-deps --no-build-isolation --no-compile --prefix=/
 
 FROM base AS runtime
 RUN useradd --uid 10001 --no-create-home appdata \
-    && mkdir -p /data/board-library /data/app-releases \
-    && chown 10001:10001 /data/board-library /data/app-releases
+    && mkdir -p /data/board-library /data/app-releases /data/community-media \
+    && chown 10001:10001 /data/board-library /data/app-releases /data/community-media
 COPY --link --from=dependencies /install/ /
 COPY --link --from=application /install/ /usr/local/
 COPY --link pyproject.toml alembic.ini ./

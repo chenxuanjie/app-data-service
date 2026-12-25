@@ -67,14 +67,24 @@ def test_comment_publish_like_reply_delete_invalidate_only_their_game(authentica
 
     command(a, "publish", body="Public comment", rating=8)
     assert version(db, game) == (0, 1)
-    payload = command(b, "like", active=True)
+    payload = command(b, "vote", vote=1)
     assert version(db, game) == (0, 2)
     assert (
         client.post(BASE + "/community/commands", headers=auth(b), json=payload).status_code == 200
     )
     assert version(db, game) == (0, 2)
-    command(b, "like", active=False)
+    command(b, "vote", vote=0)
     assert version(db, game) == (0, 3)
+    # Private dislike does not alter public like totals, so no public bump is emitted.
+    command(b, "vote", vote=-1)
+    assert version(db, game) == (0, 3)
+    # Switching from dislike to like bumps public version; switching back to dislike bumps again.
+    command(b, "vote", vote=1)
+    assert version(db, game) == (0, 4)
+    command(b, "vote", vote=-1)
+    assert version(db, game) == (0, 5)
+    command(a, "edit", body="Edited public comment")
+    assert version(db, game) == (0, 6)
     reply = "c" + uuid4().hex
     payload = dict(
         id=reply,
@@ -87,9 +97,9 @@ def test_comment_publish_like_reply_delete_invalidate_only_their_game(authentica
     assert (
         client.post(BASE + "/community/commands", headers=auth(b), json=payload).status_code == 200
     )
-    assert version(db, game) == (0, 4)
+    assert version(db, game) == (0, 7)
     command(a, "delete")
-    assert version(db, game) == (0, 5)
+    assert version(db, game) == (0, 8)
 
 
 def test_anonymous_credential_is_sync_only_and_cannot_write(authenticated):
