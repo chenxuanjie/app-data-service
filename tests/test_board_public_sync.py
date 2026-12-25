@@ -118,3 +118,34 @@ def test_anonymous_credential_is_sync_only_and_cannot_write(authenticated):
     headers = {"Authorization": "Bearer " + data["token"], "X-App-ID": "board_game_agent"}
     assert client.get(BASE + "/datasets", headers=headers).status_code == 401
     assert client.post(BASE + "/sync/upload", headers=headers, json={}).status_code == 401
+
+
+def test_notification_grant_is_bound_to_login_and_only_renews_unread_scope(authenticated):
+    client, _, authority, _ = authenticated
+    account = login(client)
+    base = BASE + "/community/notifications"
+    response = client.post(base + "/grant", headers=auth(account), json={})
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+
+    def headers(token):
+        return {"Authorization": "Bearer " + token, "X-App-ID": "board_game_agent"}
+
+    grant = headers(response.json()["grant"])
+
+    def renew(h):
+        return client.post(base + "/sync-credentials", headers=h, json={})
+
+    assert renew(auth(account)).status_code == 401
+    token = renew(grant).json()["token"]
+    claims = authority.claims(token, audience=SYNC_AUDIENCE)
+    assert claims["sync_scope"] == "notify" and claims["sub"] == account["user_id"]
+    assert claims["exp"] - claims["iat"] == 300
+    for h in [grant, headers(token)]:
+        assert client.get(BASE + "/community/players", headers=h).status_code == 401
+        assert (
+            client.post(base + "/read", headers=h, json={"ids": [str(uuid4())]}).status_code == 401
+        )
+    session = authority.claims(account["access_token"])["session_id"]
+    client.app.state.runtime.sessions.revoke(account["user_id"], session, "board_game_agent")
+    assert renew(grant).status_code == 401

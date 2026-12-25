@@ -40,6 +40,12 @@
 
 先应用迁移再更新 PowerSync 配置。`board_private_notifications` 仅读取当前应用和收件人匹配的提醒，排除公共凭据，不下发内部用户 ID。通知不加入 `PERSONAL` 上传实体，已读只通过接口写入。使用 `tools/run_sync_probe.py --board-flutter <flutter路径>` 在隔离环境验证双设备、跨账号及公共流隔离。
 
+## 安卓后台互动提醒
+
+`POST /community/notifications/grant` 仅接受有效登录会话，返回独立受众、最长 30 天的授权。后台用该授权访问 `POST /community/notifications/sync-credentials`，每次核验原会话，签发五分钟的 `sync_scope=notify` 令牌。退出时原会话撤销后不能续签，已签发的短期令牌最长仍有效五分钟。两类令牌均不能调用普通业务 API。
+
+部署时同步更新 PowerSync 的 `board_unread_notifications`。它只返回本人未读提醒，与主应用个人流和公共流隔离，不需要数据库迁移。客户端的本地退出操作会清空内存授权并取消通知。
+
 ## 资料发布入口（2026-10-27 更新）
 
 新资料改用 [SQL 资料库与统一发布服务](library-catalog.md)：只读预览 → 类型化 SQL 草稿与内容寻址文件存储 → 原子发布。使用 `board-plan-library`、`board-import-library`、`board-publish-library --batch` 三条维护命令；旧的 `--source --destination` 快照生成实现已移除。

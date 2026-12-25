@@ -3,6 +3,7 @@
 from typing import Literal
 from uuid import UUID
 
+import jwt
 import sqlalchemy as sa
 from fastapi import HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
@@ -50,6 +51,52 @@ def build_router(runtime):
     install_rule_search(router, runtime)
     install_tv_pairing(router, runtime)
     install_tv_online(router, runtime)
+
+    reminder_audience = "board-notification-grant"
+    grant_seconds = 30 * 86400
+
+    @router.post(PREFIX + "/community/notifications/grant")
+    def notification_grant(actor: Actor):
+        if not actor.session_id or not runtime.sessions:
+            raise HTTPException(401, "session_required")
+        grant = runtime.authority.issue(
+            actor.user_id,
+            reminder_audience,
+            app_id=actor.app_id,
+            seconds=grant_seconds,
+            extra={"session_id": actor.session_id},
+        )
+        return JSONResponse(
+            {"grant": grant, "user_id": actor.user_id}, headers={"Cache-Control": "no-store"}
+        )
+
+    @router.post(PREFIX + "/community/notifications/sync-credentials")
+    def notification_credentials(credentials: Credential, app_id: Application):
+        if not credentials or not runtime.sessions:
+            raise HTTPException(401, "session_required")
+        try:
+            claims = runtime.authority.claims(
+                credentials.credentials,
+                audience=reminder_audience,
+                app_id=app_id,
+                maximum_age=grant_seconds,
+            )
+            user = claims["sub"]
+            runtime.sessions.session(user, claims.get("session_id"), app_id)
+        except jwt.InvalidTokenError as exc:
+            raise HTTPException(401, "reminder_grant_expired") from exc
+        return JSONResponse(
+            {
+                "endpoint": runtime.sync_endpoint,
+                "token": runtime.authority.issue(
+                    user, SYNC_AUDIENCE, app_id=app_id, extra={"sync_scope": "notify"}
+                ),
+                "user_id": user,
+                "app_id": app_id,
+                "sync_scope": "notify",
+            },
+            headers={"Cache-Control": "no-store"},
+        )
 
     @router.post(PREFIX + "/community/sync-credentials")
     def public_sync_credentials():

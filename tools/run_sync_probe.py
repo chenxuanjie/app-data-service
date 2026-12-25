@@ -43,24 +43,28 @@ NOTE_SENTINEL = "10000000-0000-4000-8000-000000000001"
 def check_board_public_scope(authority):
     """Check pinned 1.27 NDJSON authorization, including forged SDK parameters."""
 
-    def tables(public):
+    def tables(scope=None, actor="alice"):
         token = authority.issue(
-            "alice",
+            actor,
             SYNC_AUDIENCE,
             app_id="board_game_agent",
-            extra={"sync_scope": "public"} if public else None,
+            extra={"sync_scope": scope} if scope else None,
         )
         body = {
             "buckets": [],
             "raw_data": False,
             "parameters": {"sync_scope": None, "user_id": "alice", "app_id": "zheri"},
         }
-        if public:
+        if scope:
             body["streams"] = {
                 "include_defaults": True,
                 "subscriptions": [
                     {"stream": name, "parameters": {}, "override_priority": None}
-                    for name in ("board_private_favorites", "private_expenses")
+                    for name in (
+                        "board_private_favorites",
+                        "board_private_notifications",
+                        "private_expenses",
+                    )
                 ],
             }
         result, size = set(), 0
@@ -87,8 +91,10 @@ def check_board_public_scope(authority):
                     return result
         raise RuntimeError("Public scope stream ended without checkpoint")
 
-    assert "favorites" in tables(False), "Expected fixture private favorites"
-    assert tables(True) == {"public_changes", "publication_versions"}, (
+    assert "favorites" in tables(), "Expected fixture private favorites"
+    assert tables("notify") == {"community_notifications"}, "Unread stream scope mismatch"
+    assert not tables("notify", "bob"), "Notifications leaked across accounts"
+    assert tables("public") == {"public_changes", "publication_versions"}, (
         "Public credentials leaked private data or omitted publication watermarks"
     )
     print(
