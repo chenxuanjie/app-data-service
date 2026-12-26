@@ -822,6 +822,10 @@ def create_rule_tools(engine, client=None):
 
         Returns official rules, companion clauses, and (when allowed by mode)
         designer/community rulings. Set an intent from the user's actual request.
+        If an expansion filter returns expansion_unavailable or
+        expansion_intent_requires_selection with empty available_expansion_ids,
+        the game has no separate DLC records: retry without intent or expansion
+        IDs to search built-in modules inside the base rulebook.
         """
         filters = {
             "ruleset_ids": ruleset_ids,

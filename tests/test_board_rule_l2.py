@@ -67,7 +67,12 @@ def _run_case(db, edition, revision, case):
     needed = set(case.get("required_chunks", ()))
     pages = set(case.get("required_pages", ()))
     ids = {row["chunkId"] for row in matches}
-    actual_pages = {row.get("page") for row in result["citations"]}
+    actual_pages = {
+        page
+        for row in result["citations"]
+        if row.get("page")
+        for page in range(row["page"], (row.get("pageEnd") or row["page"]) + 1)
+    }
     top = set(dict.fromkeys(row["chunkId"] for row in result["ranked_matches"][:5]))
     forbidden = set(case.get("forbidden_chunk_ids", ()))
     assert not ids & forbidden, (case["id"], ids & forbidden)

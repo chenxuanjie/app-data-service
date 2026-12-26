@@ -63,7 +63,7 @@ from .agent_runtime import (
 from .citation_text import CitationTextSanitizerBuffer, sanitize_citation_text
 from .loomex import is_valid_model_id, resolve_default_model
 from .rule_agent import FINALIZE, run_rules
-from .rule_search import AnswerMode
+from .rule_search import AnswerMode, check_ruleset_unavailable
 
 logger = logging.getLogger(__name__)
 ID = re.compile(r"[A-Za-z0-9_-]{1,96}")
@@ -720,6 +720,18 @@ class AgentService:
             if turn is not None:
                 # Never inherit an ephemeral final-answer stream binding across runs.
                 turn.pop("final_answer_binding", None)
+                if (
+                    not turn.get("ruleset_unavailable")
+                    and self.engine is not None
+                    and (preset_edition := turn["options"].get("edition_id"))
+                    and (preset_ruleset := turn["options"].get("ruleset_id"))
+                ):
+                    unavailable = await asyncio.to_thread(
+                        check_ruleset_unavailable, self.engine, preset_edition, preset_ruleset
+                    )
+                    if unavailable is not None:
+                        turn["ruleset_unavailable"] = unavailable
+                        turn["last_failure"] = "ruleset_unavailable"
             delivery_mode = "buffered" if turn is not None else "stream"
             rules_token = run_rules.set(turn)
             metrics_state = {

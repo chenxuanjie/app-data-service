@@ -172,6 +172,27 @@ def test_rule_permissions_expansions_and_pin(db, catalog, tmp_path):
     assert client.post(RULES + "/toc", json={"edition_id": "legacy"}).status_code == 404
     bad = client.post(RULES + "/toc", json={"edition_id": "first", "ruleset_id": "third"})
     assert bad.status_code == 422 and bad.json()["detail"]["code"] == "ruleset_unavailable"
+    assert rule_search.check_ruleset_unavailable(db.runtime, "first", "third") == {
+        "ruleset_id": "third"
+    }
+    assert rule_search.check_ruleset_unavailable(db.runtime, "first", "first") is None
+    assert rule_search.check_ruleset_unavailable(db.runtime, "missing", "third") is None
+    bad_exp = client.post(
+        RULES + "/toc",
+        json={"edition_id": "first", "intent": "inquiry", "query_expansion_ids": ["nope"]},
+    )
+    assert bad_exp.status_code == 422
+    assert bad_exp.json()["detail"]["code"] == "expansion_unavailable"
+    assert set(bad_exp.json()["detail"]["available_expansion_ids"]) == {"a", "b", "c", "dependent"}
+    bad_intent = client.post(RULES + "/toc", json={"edition_id": "first", "intent": "inquiry"})
+    assert bad_intent.status_code == 422
+    assert bad_intent.json()["detail"]["code"] == "expansion_intent_requires_selection"
+    assert set(bad_intent.json()["detail"]["available_expansion_ids"]) == {
+        "a",
+        "b",
+        "c",
+        "dependent",
+    }
 
     options = {"edition_id": "first", "publication_revision": before}
     toc = client.post(RULES + "/toc", json=options).json()

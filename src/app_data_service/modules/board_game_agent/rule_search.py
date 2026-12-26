@@ -147,9 +147,16 @@ def _scope(connection, revision, current, options):
     if (options.intent == "inquiry" and not temporary) or (
         options.intent == "exclude" and not excluded
     ):
-        raise RuleSearchError("expansion_intent_requires_selection")
+        raise RuleSearchError(
+            "expansion_intent_requires_selection",
+            available_expansion_ids=sorted(expansions.keys()),
+        )
     if unknown := (enabled | temporary | excluded) - expansions.keys():
-        raise RuleSearchError("expansion_unavailable", expansion_ids=sorted(unknown))
+        raise RuleSearchError(
+            "expansion_unavailable",
+            expansion_ids=sorted(unknown),
+            available_expansion_ids=sorted(expansions.keys()),
+        )
     if options.intent == "compare":
         selections = [("base", set()), *((key, {key}) for key in sorted(temporary))]
     elif options.intent == "inquiry":
@@ -869,6 +876,27 @@ def resolve_rulesets(engine, edition_id, publication_revision, requested):
             return [row["ruleset_id"] for row in _match_rulesets(saved, requested)]
         except RuleSearchError:
             return None
+
+
+def check_ruleset_unavailable(engine, edition_id, ruleset_id):
+    """Return ruleset_unavailable context if the requested printing is absent on current head."""
+    if engine is None or not edition_id or not ruleset_id:
+        return None
+    with public_snapshot(engine) as (connection, current):
+        if current is None:
+            return None
+        edition = edition_row(connection, current, edition_id)
+        if edition is None:
+            return None
+        saved = {row["ruleset_id"]: row for row in _rows(connection, m.rulesets, edition)}
+        if not saved:
+            return None
+        try:
+            _match_rulesets(saved, [ruleset_id])
+        except RuleSearchError as error:
+            if str(error) == "ruleset_unavailable":
+                return error.context
+        return None
 
 
 def revalidate_citations(engine, scope, citations):
