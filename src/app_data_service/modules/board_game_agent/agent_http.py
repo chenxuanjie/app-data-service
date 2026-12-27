@@ -40,6 +40,7 @@ from langsmith import tracing_context
 from psycopg import Error as PostgresError
 from psycopg_pool import PoolTimeout
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy.exc import SQLAlchemyError
 from starlette.responses import StreamingResponse
 
 from app_data_service.ai.lifecycle import RecoveringService
@@ -721,18 +722,6 @@ class AgentService:
             if turn is not None:
                 # Never inherit an ephemeral final-answer stream binding across runs.
                 turn.pop("final_answer_binding", None)
-                if (
-                    not turn.get("ruleset_unavailable")
-                    and self.engine is not None
-                    and (preset_edition := turn["options"].get("edition_id"))
-                    and (preset_ruleset := turn["options"].get("ruleset_id"))
-                ):
-                    unavailable = await asyncio.to_thread(
-                        check_ruleset_unavailable, self.engine, preset_edition, preset_ruleset
-                    )
-                    if unavailable is not None:
-                        turn["ruleset_unavailable"] = unavailable
-                        turn["last_failure"] = "ruleset_unavailable"
             delivery_mode = "buffered" if turn is not None else "stream"
             rules_token = run_rules.set(turn)
             retries = asyncio.Queue()
@@ -796,6 +785,29 @@ class AgentService:
                     raise TimeoutError("turn_deadline_exhausted")
                 deadline_at = started + effective_timeout
                 metrics_state["deadline"] = deadline_at
+                if (
+                    turn is not None
+                    and not turn.get("ruleset_unavailable")
+                    and self.engine is not None
+                    and (preset_edition := turn["options"].get("edition_id"))
+                    and (preset_ruleset := turn["options"].get("ruleset_id"))
+                ):
+                    try:
+                        async with asyncio.timeout(deadline_at - monotonic()):
+                            unavailable = await asyncio.to_thread(
+                                check_ruleset_unavailable,
+                                self.engine,
+                                preset_edition,
+                                preset_ruleset,
+                            )
+                    except TimeoutError:
+                        raise
+                    except (SQLAlchemyError, PostgresError, PoolTimeout, OSError):
+                        error_category = "storage_error"
+                        raise
+                    if unavailable is not None:
+                        turn["ruleset_unavailable"] = unavailable
+                        turn["last_failure"] = "ruleset_unavailable"
                 # Keep the deadline and tracing scopes inside the streaming
                 # task. Starlette writes each yielded event before the next one.
                 with tracing_context(enabled=False):

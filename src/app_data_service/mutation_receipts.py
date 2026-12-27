@@ -7,10 +7,25 @@ import sqlalchemy as sa
 from fastapi import HTTPException
 
 
-def apply_once(connection, table, actor, identifier, payload, apply, *, lock_key, compact=True):
+def apply_once(
+    connection,
+    table,
+    actor,
+    identifier,
+    payload,
+    apply,
+    *,
+    lock_key,
+    compact=True,
+    legacy_payload=None,
+):
     # Preserve each existing protocol's canonical form across upgrades.
     options = {"separators": (",", ":")} if compact else {}
-    digest = hashlib.sha256(json.dumps(payload, sort_keys=True, **options).encode()).hexdigest()
+
+    def fingerprint(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True, **options).encode()).hexdigest()
+
+    digest = fingerprint(payload)
     connection.execute(
         sa.text("SELECT pg_advisory_xact_lock(hashtextextended(:actor,:key))"),
         {"actor": actor, "key": lock_key},
@@ -23,7 +38,9 @@ def apply_once(connection, table, actor, identifier, payload, apply, *, lock_key
         .one_or_none()
     )
     if old:
-        if old["payload_hash"] != digest:
+        if old["payload_hash"] != digest and (
+            legacy_payload is None or old["payload_hash"] != fingerprint(legacy_payload)
+        ):
             raise HTTPException(409, "mutation_reused")
         return old["result"]
     result = apply()

@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import random
+import re
 from contextvars import ContextVar
 from copy import deepcopy
 from secrets import token_hex
@@ -533,6 +534,19 @@ _TRANSIENT_CODES = {
 
 def _model_failure(error):
     status, code, kind = safe_error_details(error)
+    # LangChain flattens Responses SSE error and response.failed frames to
+    # ValueError. Accept only exact SDK prefixes and known codes, never prose.
+    if (
+        isinstance(error, ValueError)
+        and not code
+        and len(error.args) == 1
+        and isinstance(error.args[0], str)
+    ):
+        match = re.match(
+            r"^(?:([a-z_]{1,64}): |ResponseError\(code='([a-z_]{1,64})', )", error.args[0]
+        )
+        if match:
+            code = match[1] or match[2]
     for token in (code, kind):
         if token in _PERMANENT_CODES:
             return token, False

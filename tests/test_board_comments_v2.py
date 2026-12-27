@@ -683,3 +683,68 @@ def test_interactions_directory_location_and_inbox(media_env, db):
         mentions=[mention],
     )
     assert bad.status_code == 422
+
+
+def test_legacy_comment_replay_preserves_original_receipt(media_env, db):
+    import hashlib
+    import json
+
+    from app_data_service.modules.board_game_agent.models import receipts
+
+    client, _ = media_env
+    alice = login(client, "alice")
+    for action, active in [("publish", False), ("delete", False), ("like", True), ("like", False)]:
+        identifier = str(uuid4())
+        old = dict(
+            id=identifier,
+            action=action,
+            game_slug="splendor",
+            comment_id="c" + uuid4().hex,
+            body="old comment" if action == "publish" else "",
+            rating=None,
+            parent_id=None,
+            active=active,
+        )
+        digest = hashlib.sha256(
+            json.dumps(old, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        result = {"id": identifier, "status": "applied"}
+        with user_transaction(db.runtime, alice["user_id"], app_id="board_game_agent") as c:
+            c.execute(
+                receipts.insert().values(
+                    user_id=alice["user_id"], id=identifier, payload_hash=digest, result=result
+                )
+            )
+        assert _cmd(client, alice, **old).json() == result
+        assert _cmd(client, alice, **old, vote=1).status_code == 422
+        old.pop("active")
+        if action == "like":
+            old.update(action="vote", vote=int(active))
+        assert _cmd(client, alice, **old).json() == result
+        for update in (
+            {"body": "changed"},
+            {"is_spoiler": True},
+            {"media_ids": ["m" + uuid4().hex]},
+            {"vote": -1},
+            {"mentions": [dict(author_id="f" * 64, nickname="abc", start=0)]},
+        ):
+            conflict = _cmd(client, alice, **(old | update))
+            assert conflict.status_code == 409
+            assert conflict.json()["detail"] == "mutation_reused"
+
+
+def test_decode_budgets_and_orientation(monkeypatch):
+    from fastapi import HTTPException
+
+    from app_data_service.modules.board_game_agent import community_media as media
+
+    result = media.process_image(_jpeg_with_exif(4200, 2100))
+    assert (result.width, result.height) == (1024, 2048)
+    monkeypatch.setattr(media, "MAX_ANIMATED_PIXELS", 64 * 48)
+    with pytest.raises(HTTPException) as error:
+        media.process_image(_animated_gif_bytes())
+    assert error.value.detail == "media_animation_too_large"
+    monkeypatch.setattr(media, "MAX_IMAGE_PIXELS", 100)
+    with pytest.raises(HTTPException) as error:
+        media.process_image(_png_bytes())
+    assert error.value.detail == "media_dimensions_too_large"

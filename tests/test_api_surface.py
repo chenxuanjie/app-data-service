@@ -17,7 +17,15 @@ def test_openapi_reports_the_project_release_version(web):
     )["project"]
     response = web.get("/openapi.json")
     assert response.status_code == 200
-    assert response.json()["info"]["version"] == project["version"]
+    spec = response.json()
+    assert spec["info"]["version"] == project["version"]
+    ids = [
+        op["operationId"]
+        for path in spec["paths"].values()
+        for op in path.values()
+        if isinstance(op, dict) and "operationId" in op
+    ]
+    assert ids and len(ids) == len(set(ids))
 
 
 def test_packaged_runtime_reads_installed_version_without_source_manifest(monkeypatch, tmp_path):

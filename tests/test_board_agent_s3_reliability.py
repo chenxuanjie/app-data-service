@@ -863,3 +863,75 @@ def test_retry_preserves_timeout_and_handles_missing_headers_and_stream_codes(mo
         assert metrics["failure_reason"] == "upstream_timeout"
     finally:
         agent_runtime.run_metrics.reset(token)
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        {"type": "error", "code": "server_error", "message": "private diagnostics"},
+        {
+            "type": "response.failed",
+            "response": {"error": {"code": "server_error", "message": "private diagnostics"}},
+        },
+    ],
+)
+def test_responses_stream_failure_retry_before_output(monkeypatch, frame):
+    from app_data_service.modules.board_game_agent import agent_runtime
+
+    monkeypatch.setattr(agent_runtime, "_retry_delay", lambda *_: 0.01)
+    calls = []
+
+    def provider(request):
+        calls.append(1)
+        if len(calls) == 2:
+            return model_stream(["recovered"])
+        prefix = (
+            ""
+            if len(calls) == 1
+            else model_stream(["partial output. "]).text.split("data: [DONE]")[0]
+        )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text=prefix + "data: " + json.dumps(frame) + "\n\ndata: [DONE]\n\n",
+        )
+
+    async def scenario():
+        async with endpoint(monkeypatch, provider) as (client, _):
+            first = events(await client.post(PATH, json=body("r1")))
+            assert first[-1]["type"] == "RUN_FINISHED"
+            assert [e["value"]["reason"] for e in first if e.get("name") == "model_retry"] == [
+                "server_error"
+            ]
+            partial = events(await client.post(PATH, json=body("r2", thread="second")))
+            assert partial[-1]["type"] == "RUN_ERROR"
+            assert len(calls) == 3
+            assert "private diagnostics" not in str([first, partial])
+
+    asyncio.run(scenario())
+    assert agent_runtime._model_failure(ValueError("unknown: server_error: busy")) == (
+        "upstream_response",
+        False,
+    )
+
+
+def test_printing_preflight_reports_storage_failure_and_releases_thread(monkeypatch):
+    from sqlalchemy.exc import SQLAlchemyError
+
+    def fail(*_):
+        raise SQLAlchemyError("private database details")
+
+    monkeypatch.setattr(agent_http, "check_ruleset_unavailable", fail)
+
+    async def scenario():
+        async with endpoint(monkeypatch, lambda _: model_stream(["ok"])) as (client, service):
+            service.engine = object()
+            for run in ("r1", "r2"):
+                command = body(run)
+                command["options"].update(edition_id="first", ruleset_id="first")
+                parsed = events(await client.post(PATH, json=command))
+                assert [e["type"] for e in parsed] == ["RUN_STARTED", "RUN_ERROR"]
+                assert parsed[-1]["reason"] == "storage_error"
+                assert "private database" not in str(parsed)
+
+    asyncio.run(scenario())

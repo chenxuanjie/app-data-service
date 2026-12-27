@@ -874,8 +874,9 @@ _INQUIRY = re.compile(
     re.I,
 )
 _EXCLUDE = re.compile(
-    r"不(?:加|用|算|带|含|考虑|開|开|启用|加入|包括)(?!分|钱|积分)|没(?:开|加|启用)|排除|"
-    r"\b(?:without|exclude|excluding|base game only|not using)\b",
+    r"(?:不(?:加入|加|用|算|带|含|考虑|開|开|启用|包括)|没(?:开|加|启用)|排除|"
+    r"\b(?:without|exclude|excluding|not using)\b(?:\s+the)?)"
+    r"\s*(?:扩展|扩充|擴展|擴充)?\s*[《「“\"]?$",
     re.I,
 )
 _COMPARE = re.compile(
@@ -883,7 +884,7 @@ _COMPARE = re.compile(
 )
 
 
-def _named_expansion(question, rows):
+def _named_expansion(question, rows, *, excluded=False):
     """Resolve one unambiguous catalog name, preferring a longer overlapping title."""
     text = question.casefold().replace("_", "-")
     names = defaultdict(set)
@@ -903,6 +904,8 @@ def _named_expansion(question, rows):
     ]
     keys = set()
     for hit in re.finditer("|".join(patterns), text):
+        if excluded and not _EXCLUDE.search(text[: hit.start()]):
+            continue
         keys.update(names[hit[0]])
         if len(keys) > 1:
             return None
@@ -936,14 +939,13 @@ def question_filters(engine, edition_id, revision, question, enabled, filters):
         return {}
     # A preface such as "这局不加扩展，只想了解…" describes the current
     # table. A negative in the actual question still excludes the expansion.
-    negative = _EXCLUDE.search(target)
-    if negative and not enabled:
-        return {}
     with public_snapshot(engine) as (connection, current):
         edition = edition_row(connection, revision, edition_id)
         if current is None or edition is None:
             return {}
-        key = _named_expansion(target, _rows(connection, m.expansions, edition))
+        rows = list(_rows(connection, m.expansions, edition))
+        key = _named_expansion(target, rows)
+        negative = key and _named_expansion(target, rows, excluded=True) == key
     if not key:
         return {}
     if negative:

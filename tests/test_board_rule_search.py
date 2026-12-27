@@ -1131,6 +1131,11 @@ def test_named_inquiry_pins_only_question_scope(db, tmp_path, monkeypatch):
     assert resolve("只按基础版怎么玩？", ["a", "b"])["excluded_expansion_ids"] == ["a", "b"]
     assert resolve("不算蓝月时规则是什么？", ["a", "b"])["excluded_expansion_ids"] == ["a"]
     assert not resolve("蓝月怎么玩？", ["a"])
+    assert not resolve("蓝月里可以不用支付金币吗？", ["a"])
+    assert not resolve("蓝月的效果不加分吗？", ["a"])
+    assert not resolve("Can I use Blue Moon without paying?", ["a"])
+    assert resolve("How to play without the Blue Moon?", ["a"])["excluded_expansion_ids"] == ["a"]
+    assert resolve("不启用《蓝月》怎么玩？", ["a"])["excluded_expansion_ids"] == ["a"]
     assert not resolve("这局如何获胜？")
     assert not resolve("蓝月怎么玩？", intent="exclude", excluded_expansion_ids=["a"])
 
