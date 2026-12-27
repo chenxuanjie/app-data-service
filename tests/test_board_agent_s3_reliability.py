@@ -5,6 +5,7 @@ import json
 import logging
 
 import httpx
+import pytest
 from test_board_agent_http import PATH, body, endpoint, events, navigation_stream, resume
 from test_board_agent_runtime import model_stream
 
@@ -820,3 +821,45 @@ def test_model_retries_only_transient_errors_and_reports_safe_reason(monkeypatch
             assert "private diagnostics" not in str([parsed, denied, exhausted])
 
     asyncio.run(scenario())
+
+
+def test_retry_preserves_timeout_and_handles_missing_headers_and_stream_codes(monkeypatch):
+    from openai import APIError
+
+    from app_data_service.modules.board_game_agent import agent_runtime
+
+    # Bug B: response.headers being None must not crash _retry_delay
+    class _FakeResponse:
+        headers = None
+
+    class _FakeError:
+        response = _FakeResponse()
+
+    delay = agent_runtime._retry_delay(_FakeError(), 0)
+    assert 0.2 <= delay <= 0.3
+
+    # Bug C: transient API error codes without HTTP status are retried
+    stream_err = APIError(
+        "server busy", httpx.Request("POST", "https://example.invalid"), body=None
+    )
+    stream_err.code = "server_error"
+    assert agent_runtime._model_failure(stream_err) == ("server_error", True)
+    rate_err = APIError("rate limit", httpx.Request("POST", "https://example.invalid"), body=None)
+    rate_err.code = "rate_limit_exceeded"
+    assert agent_runtime._model_failure(rate_err) == ("rate_limit_exceeded", True)
+
+    # Bug A: upstream_timeout when retry delay exceeds remaining deadline stays UpstreamTimeoutError
+    monkeypatch.setattr(agent_runtime, "_retry_delay", lambda *_: 10.0)
+    metrics = {"retry_queue": asyncio.Queue(), "deadline": agent_runtime.monotonic() + 1.0}
+    token = agent_runtime.run_metrics.set(metrics)
+    try:
+
+        async def fail_timeout():
+            raise httpx.ReadTimeout("timed out")
+
+        with pytest.raises(agent_runtime.UpstreamTimeoutError):
+            asyncio.run(agent_runtime._invoke_model_with_stop(fail_timeout, "test-model"))
+        assert metrics["error_category"] == "upstream_timeout"
+        assert metrics["failure_reason"] == "upstream_timeout"
+    finally:
+        agent_runtime.run_metrics.reset(token)

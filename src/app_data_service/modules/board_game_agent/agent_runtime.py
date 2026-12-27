@@ -524,6 +524,12 @@ _PERMANENT_CODES = {
     "invalid_request_error",
 }
 
+_TRANSIENT_CODES = {
+    "server_error",
+    "rate_limit_exceeded",
+    "overloaded_error",
+}
+
 
 def _model_failure(error):
     status, code, kind = safe_error_details(error)
@@ -536,12 +542,15 @@ def _model_failure(error):
         return "upstream_timeout", True
     if isinstance(error, (APIConnectionError, httpx.TransportError)):
         return "upstream_connection", True
+    for token in (code, kind):
+        if token in _TRANSIENT_CODES:
+            return token, True
     return "upstream_response", False
 
 
 def _retry_delay(error, attempt):
-    headers = getattr(getattr(error, "response", None), "headers", {})
-    hint = headers.get("retry-after", "")
+    headers = getattr(getattr(error, "response", None), "headers", None) or {}
+    hint = str(headers.get("retry-after") or "").strip()
     if hint.isdigit() and len(hint) <= 6:
         return float(hint)
     return 0.25 * 2**attempt * random.uniform(0.9, 1.1)
@@ -561,22 +570,23 @@ async def _invoke_model_with_stop(call_factory, model_label):
             timeout = reason == "upstream_timeout"
             if metrics is not None:
                 metrics["failure_reason"] = reason
-            if (
-                metrics is None
-                or "retry_queue" not in metrics
-                or not transient
-                or attempt >= 4
-                or metrics.get("output_started")
-                or (stop and stop.is_set())
-            ):
+            delay = (
+                _retry_delay(error, attempt)
+                if (
+                    metrics is not None
+                    and "retry_queue" in metrics
+                    and transient
+                    and attempt < 4
+                    and not metrics.get("output_started")
+                    and not (stop and stop.is_set())
+                )
+                else None
+            )
+            if delay is None or delay >= metrics["deadline"] - monotonic():
                 if metrics is not None:
                     metrics["error_category"] = "upstream_timeout" if timeout else "model_error"
                 if timeout:
                     raise UpstreamTimeoutError("upstream_read_timeout") from None
-                raise RuntimeError("model_request_failed") from None
-            delay = _retry_delay(error, attempt)
-            if delay >= metrics["deadline"] - monotonic():
-                metrics["error_category"] = "model_error"
                 raise RuntimeError("model_request_failed") from None
             metrics["model_retries"] = metrics.get("model_retries", 0) + 1
             metrics["retry_queue"].put_nowait((attempt + 1, reason))
