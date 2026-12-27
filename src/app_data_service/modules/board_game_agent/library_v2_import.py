@@ -331,6 +331,13 @@ def _records(plan, record, prefix):
             bind(row, row["role"], resource_id)
     for row in docs.values():
         doc_kind = "faq" if row["content_type"] in ("faq", "ruling") else "knowledge"
+        if row["content_type"] == "ruling" and row["publish_reader_doc"]:
+            has_reader_item = any(
+                chunk["doc"] == row["id"] and chunk.get("reader") is True
+                for chunk in record["chunks"].values()
+            )
+            if not has_reader_item:
+                raise ValueError("ruling_reader_doc_requires_faq_v2")
         resource_id = _add_resource(
             plan,
             key,
@@ -425,6 +432,7 @@ def _records(plan, record, prefix):
                     or (
                         qa
                         and permitted
+                        and doc["content_origin"] == "local_translation"
                         and sources[ref["source_id"]]["visibility"] == "archive_only"
                     ),
                 )

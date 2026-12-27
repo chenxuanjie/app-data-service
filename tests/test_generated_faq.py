@@ -2,8 +2,11 @@
 
 import asyncio
 import hashlib
+import importlib.util
 import json
 import os
+import shutil
+import sys
 from copy import deepcopy
 from pathlib import Path
 
@@ -803,3 +806,171 @@ def test_expansion_faq_is_scoped(tmp_path, faq_record):
     faq["items"][0]["requires_expansion_ids"] = []
     with pytest.raises(ValueError):
         build_plan(tmp_path, r)
+
+
+def test_ruling_publish_reader_doc_without_faq_v2_is_rejected(tmp_path, faq_record):
+    doc = faq_record["game"]["rule_docs"][0]
+    doc.update(content_type="ruling", publish_reader_doc=True)
+    chunk = faq_record["chunks"]["faq.answer"]
+    chunk.update(content_type="ruling", reader=False)
+    faq_record["reader_faq"] = None
+    with pytest.raises(ValueError, match="ruling_reader_doc_requires_faq_v2"):
+        build_plan(tmp_path, faq_record)
+
+
+def test_real_skill_compiler_cross_repo_contract(tmp_path, monkeypatch):
+    compiler_path = Path(
+        os.environ.get(
+            "BOARD_LIBRARY_COMPILER",
+            r"C:\Study\MyCode\MyProject\aiConfig\skills\board-game-agent\scripts\bga_lib.py",
+        )
+    )
+    if not compiler_path.is_file():
+        pytest.skip("Skill bga_lib.py not found for cross-repo contract test")
+    compiler_python = os.environ.get("BOARD_LIBRARY_COMPILER_PYTHON")
+    if not compiler_python:
+        if importlib.util.find_spec("PIL"):
+            compiler_python = sys.executable
+        else:
+            compiler_python = shutil.which("python") or shutil.which("python3")
+    if not compiler_python:
+        pytest.skip("Python interpreter with Pillow not found for Skill compiler test")
+    game_dir = tmp_path / "games" / "cross-demo"
+    (game_dir / "raw").mkdir(parents=True)
+    (game_dir / "rules").mkdir(parents=True)
+    pdf = (
+        b"%PDF-1.4\n"
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>\nendobj\n"
+        b"xref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n"
+        b"0000000058 00000 n \n0000000115 00000 n \n"
+        b"trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n190\n%%EOF\n"
+    )
+    (game_dir / "raw" / "manual.pdf").write_bytes(pdf)
+    post = b'{"answer": "Yes"}'
+    (game_dir / "raw" / "se-100.json").write_bytes(post)
+    (game_dir / "rules" / "base.md").write_text(
+        "# 核心阶段 <!-- p.1-1 -->\n\n## 开局 (Start) <!-- id: setup.start -->\n开局正文。\n",
+        encoding="utf-8",
+    )
+    (game_dir / "rules" / "community-faq.md").write_text(
+        "# 社区问答\n\n"
+        "## 能否跳过 <!-- id: faq.skip | reader: true"
+        " | processing: faithful | disputed: false -->\n\n"
+        "**问**：可以跳过吗？\n\n"
+        "**答**：可以。\n\n"
+        "```evidence\n"
+        "- {kind: web_post, source_id: se-100, "
+        'permalink: "https://boardgames.stackexchange.com/a/101", '
+        'post_id: "101", '
+        'question_url: "https://boardgames.stackexchange.com/questions/100", '
+        'author: "Alice", author_role: "community", posted_at: "2024-01-01", '
+        'authority: community, quote: "Yes"}\n'
+        "```\n",
+        encoding="utf-8",
+    )
+    (game_dir / "rules" / "eval.yaml").write_text(
+        "schema_version: 2\ngame_id: cross-demo\ncases:\n"
+        + "".join(
+            f"- {{id: q{i}, query: '问题{i}', blind: {'true' if i < 5 else 'false'}, "
+            f"required_chunks: [setup.start], expected_verdict: '是'}}\n"
+            for i in range(12)
+        ),
+        encoding="utf-8",
+    )
+    (game_dir / "game.yaml").write_text(
+        "schema_version: 2\n"
+        "id: cross-demo\n"
+        "slug: cross_demo\n"
+        "edition_code: first\n"
+        "bgg_id: 999999\n"
+        "titles: {zhHans: 跨仓测试, en: Cross Demo}\n"
+        "coverage:\n"
+        "  rules_en: complete\n"
+        "  rules_zh: missing\n"
+        "  faq: partial\n"
+        "  errata: missing\n"
+        "  images: missing\n"
+        "  notes: ''\n"
+        "rulesets:\n"
+        "  - id: first\n"
+        "    label: 第一版\n"
+        "    language: en\n"
+        "    default: true\n"
+        "    aliases: []\n"
+        "    source_id: manual\n"
+        "sources:\n"
+        "  - id: manual\n"
+        "    file: raw/manual.pdf\n"
+        "    kind: rulebook\n"
+        "    authority: official\n"
+        "    language: en\n"
+        "    status: available\n"
+        "    source_url: https://example.invalid/manual.pdf\n"
+        "    retrieved_at: '2026-01-01'\n"
+        f"    sha256: '{hashlib.sha256(pdf).hexdigest()}'\n"
+        "    acquisition_basis: test\n"
+        "    visibility: public\n"
+        "    publish_file: true\n"
+        "    ai_enabled: true\n"
+        "  - id: se-100\n"
+        "    file: raw/se-100.json\n"
+        "    kind: faq\n"
+        "    authority: community\n"
+        "    language: en\n"
+        "    status: available\n"
+        "    source_url: https://boardgames.stackexchange.com/questions/100\n"
+        "    retrieved_at: '2026-01-01'\n"
+        f"    sha256: '{hashlib.sha256(post).hexdigest()}'\n"
+        "    acquisition_basis: test\n"
+        "    visibility: archive_only\n"
+        "    publish_file: false\n"
+        "    ai_enabled: false\n"
+        "rule_docs:\n"
+        "  - id: base\n"
+        "    file: rules/base.md\n"
+        "    ruleset_ids: [first]\n"
+        "    language: zh-Hans\n"
+        "    source_language: en\n"
+        "    source_authority: official\n"
+        "    content_origin: local_translation\n"
+        "    content_type: rule\n"
+        "    derived_from: [manual]\n"
+        "    visibility: public\n"
+        "    publish_reader_doc: true\n"
+        "    ai_enabled: true\n"
+        "  - id: cfaq\n"
+        "    file: rules/community-faq.md\n"
+        "    ruleset_ids: [unknown]\n"
+        "    language: zh-Hans\n"
+        "    source_language: en\n"
+        "    source_authority: community\n"
+        "    content_origin: local_translation\n"
+        "    content_type: faq\n"
+        "    derived_from: [se-100]\n"
+        "    visibility: public\n"
+        "    publish_reader_doc: true\n"
+        "    ai_enabled: true\n"
+        "glossary: []\n"
+        "display:\n"
+        "  enabled: true\n"
+        "  sort_order: 0\n"
+        "  card_accent: '0xFF123456'\n"
+        "  score: ''\n"
+        "  supported_players: [2]\n"
+        "  recommended_player: 2\n"
+        "  categories: [family]\n"
+        "  locales:\n"
+        "    zhHans: {title: 跨仓测试}\n"
+        "    en: {title: Cross Demo}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("BOARD_LIBRARY_COMPILER", str(compiler_path))
+    monkeypatch.setenv("BOARD_LIBRARY_COMPILER_PYTHON", compiler_python)
+    plan = plan_library(tmp_path)
+    assert not plan.errors, plan.errors
+    chunks = {c["chunk_id"]: c for c in plan.rows[m.rule_chunks.name]}
+    assert chunks["setup.start"]["section_path"] == "核心阶段 > 开局 (Start)"
+    assert chunks["faq.skip"]["ai_enabled"] is True
+    assert any(r["id"] == "cross-demo:derived:faq" for r in plan.rows[m.resources.name])
