@@ -45,6 +45,7 @@ from app_data_service.ai.provider import (
 
 from .favorite_rankings import RankingLocale, RankingsUnavailable, read_favorite_rankings
 from .rule_agent import FINALIZE, RULE_TOOLS, consume_repair, create_rule_tools, run_rules
+from .rule_search import QUESTION_SCOPE_EDITIONS
 
 logger = logging.getLogger(__name__)
 
@@ -399,6 +400,15 @@ def _build_system_message(base_system, options, *, confirmed=None, inline_citati
     edition = options.get("edition_id")
     mode = options.get("answer_mode", "official_only")
     if edition:
+        scope_guidance = (
+            "For questions about a named expansion outside the current game, use inquiry "
+            "on the FIRST lookup, even if the user says it is not in play. The catalog can "
+            "resolve the name from the question. Do not invent IDs. Follow the returned "
+            "groups for subsequent calls, without changing the player's configuration. "
+            "Use compare for distinct requested groups, "
+            if edition in QUESTION_SCOPE_EDITIONS
+            else "Use inquiry only for named expansions, compare for distinct requested groups, "
+        )
         system = SystemMessage(
             content=(
                 SYSTEM_PROMPT
@@ -443,8 +453,8 @@ def _build_system_message(base_system, options, *, confirmed=None, inline_citati
                 "expansion_intent_requires_selection with empty available_expansion_ids, "
                 "the content may be built into a compilation rulebook: immediately retry "
                 "search_game_rules without intent or expansion IDs instead of refusing. "
-                "Use inquiry only for named expansions, compare for distinct requested groups, "
-                "and exclude only for explicitly excluded expansion IDs. "
+                + scope_guidance
+                + "and exclude only for explicitly excluded expansion IDs. "
                 "Unmarked printings are references, and explicit unknown "
                 "printings require calling search_game_rules first and then clarification. "
                 "Apply only supported overrides. If competing effects might apply, inspect their "
@@ -644,6 +654,19 @@ def _create_final_answer_middleware(base_model: BaseChatModel):
             confirmed=confirmed,
             inline_citations=inline_citations,
         )
+        scope = turn.get("scope") or {}
+        if (
+            options.get("edition_id") in QUESTION_SCOPE_EDITIONS
+            and scope.get("intent") == "inquiry"
+            and set(scope.get("query_expansion_ids", ()))
+            - set(options.get("enabled_expansion_ids", ()))
+        ):
+            system = SystemMessage(
+                content=system.content
+                + " This is a hypothetical expansion inquiry. Briefly state that the "
+                "queried expansion is not active in the current game and the setup is unchanged, "
+                "then answer the rules question for that expansion."
+            )
         configured = _apply_model_options(base_model, options)
         stream_token = token_hex(8)
         revision = confirmed.get("publicationRevision")

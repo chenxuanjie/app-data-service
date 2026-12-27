@@ -699,6 +699,18 @@ def create_rule_tools(engine, client=None):
                 if "revision" not in turn:
                     turn["revision"] = await asyncio.to_thread(rules.pin_revision, engine)
                 revision = turn["revision"]
+                if edition_id in rules.QUESTION_SCOPE_EDITIONS:
+                    filters.update(
+                        await asyncio.to_thread(
+                            rules.question_filters,
+                            engine,
+                            edition_id,
+                            revision,
+                            turn.get("question"),
+                            options.get("enabled_expansion_ids", []),
+                            filters,
+                        )
+                    )
             except rules.RuleSearchError as error:
                 turn["last_failure"] = str(error)
                 return failed(str(error), **error.context)

@@ -861,6 +861,111 @@ def pin_revision(engine):
         return revision
 
 
+# Duel has distinct library and deployed edition IDs. Do not match by prefix:
+# other titles in either series may have different expansion semantics.
+QUESTION_SCOPE_EDITIONS = frozenset({"splendor", "7-wonders-duel", "seven-wonders-duel"})
+
+
+# Only use the original player question. A model's rewritten search terms
+# cannot select an expansion or change the player's saved configuration.
+_INQUIRY = re.compile(
+    r"了解|咨询|問一下|问一下|想问|想知道|假如|假设|如果|以后加入|怎么|如何|能否|可以吗|有什么用|"
+    r"规则|規則|扩展|扩充|擴展|擴充|[?？]|\b(?:how|what|can|could|if|about|expansion)\b",
+    re.I,
+)
+_EXCLUDE = re.compile(
+    r"不(?:加|用|算|带|含|考虑|開|开|启用|加入|包括)(?!分|钱|积分)|没(?:开|加|启用)|排除|"
+    r"\b(?:without|exclude|excluding|base game only|not using)\b",
+    re.I,
+)
+_COMPARE = re.compile(
+    r"比较|对比|区别|差异|不同|比較|區別|\b(?:compare|versus|vs|difference)\b", re.I
+)
+
+
+def _named_expansion(question, rows):
+    """Resolve one unambiguous catalog name, preferring a longer overlapping title."""
+    text = question.casefold().replace("_", "-")
+    names = defaultdict(set)
+    for row in rows:
+        key = row["expansion_id"]
+        for name in (key, *row["titles"].values(), *row["aliases"]):
+            name = name.strip().casefold().replace("_", "-")
+            if len(name) >= 2:
+                names[name].add(key)
+    if not names:
+        return None
+    # Match longest first at the same position. Avoid treating "art" as
+    # a reference to an expansion inside the word "start".
+    patterns = [
+        r"(?<![a-z0-9])" + re.escape(name) + r"(?![a-z0-9])" if name.isascii() else re.escape(name)
+        for name in sorted(names, key=len, reverse=True)
+    ]
+    keys = set()
+    for hit in re.finditer("|".join(patterns), text):
+        keys.update(names[hit[0]])
+        if len(keys) > 1:
+            return None
+    return next(iter(keys), None)
+
+
+def question_filters(engine, edition_id, revision, question, enabled, filters):
+    """Resolve a named hypothetical before the first successful tool pins scope."""
+    if edition_id not in QUESTION_SCOPE_EDITIONS or not question or engine is None:
+        return {}
+    parts = re.split(
+        r"只想了解|只是想问|只想知道|想咨询|但想了解|只想问|"
+        r"\b(?:curious about|just asking about)\b",
+        question,
+        flags=re.I,
+    )
+    target = parts[-1]
+    # Explicit base-only requests temporarily exclude all active expansions.
+    if re.search(r"只(?:按|用|看|算)基[础礎]|仅按本体|只按本体|\bbase game only\b", target, re.I):
+        return {
+            "intent": "exclude" if enabled else "ruling",
+            "excluded_expansion_ids": list(enabled),
+            "query_expansion_ids": [],
+        }
+    if len(filters.get("query_expansion_ids") or []) > 1:
+        return {}
+    compare = bool(
+        _COMPARE.search(target) and re.search(r"基础|基礎|本体|本體|\bbase\b", target, re.I)
+    )
+    if not (compare or filters.get("intent") == "inquiry" or _INQUIRY.search(question)):
+        return {}
+    # A preface such as "这局不加扩展，只想了解…" describes the current
+    # table. A negative in the actual question still excludes the expansion.
+    negative = _EXCLUDE.search(target)
+    if negative and not enabled:
+        return {}
+    with public_snapshot(engine) as (connection, current):
+        edition = edition_row(connection, revision, edition_id)
+        if current is None or edition is None:
+            return {}
+        key = _named_expansion(target, _rows(connection, m.expansions, edition))
+    if not key:
+        return {}
+    if negative:
+        if key not in enabled:
+            return {}
+        return {"intent": "exclude", "excluded_expansion_ids": [key], "query_expansion_ids": []}
+    if not compare and (
+        key in enabled
+        or filters.get("intent") == "compare"
+        or (
+            len(parts) == 1
+            and (filters.get("intent") == "exclude" or filters.get("excluded_expansion_ids"))
+        )
+    ):
+        return {}
+    return {
+        "intent": "compare" if compare else "inquiry",
+        "query_expansion_ids": [key],
+        "excluded_expansion_ids": [],
+    }
+
+
 def resolve_rulesets(engine, edition_id, publication_revision, requested):
     """Map requested printing IDs or aliases to canonical ruleset IDs at the pinned revision."""
     if engine is None or not requested:
