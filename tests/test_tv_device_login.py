@@ -156,6 +156,35 @@ def test_signed_in_tv_is_only_discoverable_and_connectable_within_its_account(
     assert client.get(online, headers=bearer(phone)).json() == {"devices": []}
 
 
+def test_tv_advertises_native_lan_address_to_its_account_only(authenticated):
+    client, _, _, _ = authenticated
+    client.headers["X-App-ID"] = "board_game_agent"
+    phone, tv, other = login(client), login(client), login(client, "bob")
+    tv_id = str(uuid4())
+    online = f"{PREFIX}/online"
+    heartbeat = f"{online}/{tv_id}/heartbeat?remote=true"
+    endpoint = {"host": "192.168.1.50", "port": 8765, "name": "Living room TV"}
+
+    for invalid in (
+        {"kind": "web", "lan": endpoint},
+        {"kind": "windows", "lan": {**endpoint, "host": "127.0.0.1"}},
+        {"kind": "windows", "lan": {**endpoint, "host": "8.8.8.8"}},
+        {"kind": "android", "lan": {**endpoint, "port": 65536}},
+    ):
+        assert client.post(heartbeat, headers=bearer(tv), json=invalid).status_code == 422
+
+    payload = {"kind": "windows", "lan": endpoint}
+    assert client.post(heartbeat, headers=bearer(tv), json=payload).status_code == 200
+    assert client.get(online, headers=bearer(other)).json() == {"devices": []}
+    row = {"id": tv_id, "kind": "windows", "status": "available"}
+    assert client.get(online, headers=bearer(phone)).json() == {
+        "devices": [{**row, "lan": {**endpoint, "id": tv_id}}]
+    }
+
+    assert client.post(heartbeat, headers=bearer(tv), json={"kind": "windows"}).status_code == 200
+    assert client.get(online, headers=bearer(phone)).json() == {"devices": [row]}
+
+
 def test_native_pairing_is_single_use_and_revocable_by_its_owner(authenticated):
     client, _, _, _ = authenticated
     client.headers["X-App-ID"] = "board_game_agent"

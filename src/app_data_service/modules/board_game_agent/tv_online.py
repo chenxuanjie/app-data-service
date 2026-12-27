@@ -2,18 +2,19 @@
 
 import asyncio
 import json
+from ipaddress import IPv4Address
 from typing import Literal
 from uuid import UUID, uuid4
 
 import sqlalchemy as sa
 from fastapi import HTTPException
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app_data_service.dependencies import Actor
 from app_data_service.store import user_transaction
 
-from .tv_pairing import APP, PREFIX
+from .tv_pairing import APP, LOCAL_IPV4, PREFIX
 
 TABLE = "board_game_agent.tv_online"
 ONLINE = """
@@ -35,9 +36,29 @@ PHONE_ACTIVE = """
 REMOTE_ALIVE = "tv.remote_id=:remote AND tv.remote_until > now()"
 
 
+class LanEndpoint(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    host: IPv4Address
+    port: int = Field(ge=1, le=65535)
+    name: str = Field(min_length=1, max_length=80)
+
+    @model_validator(mode="after")
+    def private_ipv4_only(self):
+        if not any(self.host in network for network in LOCAL_IPV4):
+            raise ValueError("LAN endpoint must use private IPv4")
+        return self
+
+
 class Heartbeat(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    kind: Literal["android", "web"]
+    kind: Literal["android", "web", "windows"]
+    lan: LanEndpoint | None = None
+
+    @model_validator(mode="after")
+    def native_receiver_only(self):
+        if self.lan is not None and self.kind == "web":
+            raise ValueError("Only a native TV can advertise a LAN receiver")
+        return self
 
 
 class RemoteKey(BaseModel):
@@ -69,7 +90,15 @@ def install(router, runtime):
     @router.post(PREFIX + "/online/{tv_id}/heartbeat")
     def heartbeat(tv_id: UUID, body: Heartbeat, actor: Actor, remote: bool = False):
         runtime.auth_quota.consume(APP, [(("tv-online-heartbeat", actor.session_id), 60)])
-        values = params(actor, id=tv_id, kind=body.kind, supports_remote=remote)
+        values = params(
+            actor,
+            id=tv_id,
+            kind=body.kind,
+            supports_remote=remote,
+            lan_host=str(body.lan.host) if body.lan else None,
+            lan_port=body.lan.port if body.lan else None,
+            display_name=body.lan.name if body.lan else None,
+        )
         with scope(actor) as c:
             c.exec_driver_sql("SET LOCAL lock_timeout = '3s'")
             c.execute(
@@ -79,11 +108,15 @@ def install(router, runtime):
             saved = c.scalar(
                 sa.text(f"""
                     INSERT INTO {TABLE} AS tv
-                        (user_id, id, tv_session_id, kind, online_until, supports_remote)
+                        (user_id, id, tv_session_id, kind, online_until, supports_remote,
+                         lan_host, lan_port, display_name)
                     VALUES (:user, :id, :session, :kind, now() + interval '30 seconds',
-                        :supports_remote)
+                        :supports_remote, :lan_host, :lan_port, :display_name)
                     ON CONFLICT (user_id, id) DO UPDATE SET
-                        online_until=excluded.online_until, supports_remote=excluded.supports_remote
+                        online_until=excluded.online_until,
+                        supports_remote=excluded.supports_remote,
+                        lan_host=excluded.lan_host, lan_port=excluded.lan_port,
+                        display_name=excluded.display_name
                     WHERE tv.tv_session_id=:session AND tv.kind=:kind
                     RETURNING id
                 """),
@@ -129,7 +162,7 @@ def install(router, runtime):
         with scope(actor) as c:
             rows = c.execute(
                 sa.text(f"""
-                    SELECT tv.id, tv.kind,
+                    SELECT tv.id, tv.kind, tv.lan_host, tv.lan_port, tv.display_name,
                        CASE WHEN tv.phone_session_id IS DISTINCT FROM :session
                                  OR tv.remote_until <= now() THEN 'available'
                             WHEN tv.acknowledged THEN 'connected' ELSE 'connecting' END AS status
@@ -142,7 +175,23 @@ def install(router, runtime):
             return respond(
                 {
                     "devices": [
-                        dict(id=str(row["id"]), kind=row["kind"], status=row["status"])
+                        {
+                            "id": str(row["id"]),
+                            "kind": row["kind"],
+                            "status": row["status"],
+                            **(
+                                {
+                                    "lan": {
+                                        "id": str(row["id"]),
+                                        "host": row["lan_host"],
+                                        "port": row["lan_port"],
+                                        "name": row["display_name"],
+                                    }
+                                }
+                                if row["lan_host"] is not None
+                                else {}
+                            ),
+                        }
                         for row in rows
                     ]
                 }
