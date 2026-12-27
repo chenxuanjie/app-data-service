@@ -788,3 +788,35 @@ def test_bug17_metrics_cover_cancel_before_text_and_never_leak_prompts_or_secret
             assert secret_prompt not in caplog.text
 
     asyncio.run(scenario())
+
+
+def test_model_retries_only_transient_errors_and_reports_safe_reason(monkeypatch):
+    from app_data_service.modules.board_game_agent import agent_runtime
+
+    monkeypatch.setattr(agent_runtime, "_retry_delay", lambda *_: 0.01)
+    calls = []
+
+    def provider(_request):
+        calls.append(1)
+        if len(calls) == 3:
+            return model_stream(["Recovered"])
+        status = 401 if len(calls) == 4 else 503
+        return httpx.Response(status, json={"error": {"message": "private diagnostics"}})
+
+    async def scenario():
+        async with endpoint(monkeypatch, provider) as (client, _):
+            parsed = events(await client.post(PATH, json=body("retry", thread="retry1")))
+            assert parsed[-1]["type"] == "RUN_FINISHED"
+            assert [e["value"]["attempt"] for e in parsed if e.get("name") == "model_retry"] == [
+                1,
+                2,
+            ]
+            denied = events(await client.post(PATH, json=body("denied", thread="retry2")))
+            assert denied[-1]["reason"] == "http_401"
+            assert len(calls) == 4
+            exhausted = events(await client.post(PATH, json=body("fail", thread="retry3")))
+            assert exhausted[-1]["reason"] == "http_503"
+            assert len(calls) == 9
+            assert "private diagnostics" not in str([parsed, denied, exhausted])
+
+    asyncio.run(scenario())

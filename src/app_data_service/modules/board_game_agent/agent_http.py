@@ -18,6 +18,7 @@ import anyio
 import httpx
 from ag_ui.core import (
     AssistantMessage,
+    CustomEvent,
     RunAgentInput,
     RunErrorEvent,
     RunFinishedEvent,
@@ -734,7 +735,9 @@ class AgentService:
                         turn["last_failure"] = "ruleset_unavailable"
             delivery_mode = "buffered" if turn is not None else "stream"
             rules_token = run_rules.set(turn)
+            retries = asyncio.Queue()
             metrics_state = {
+                "retry_queue": retries,
                 "model_calls": 0,
                 "model_ms": 0,
                 "tool_calls": 0,
@@ -792,11 +795,13 @@ class AgentService:
                 if effective_timeout <= 0:
                     raise TimeoutError("turn_deadline_exhausted")
                 deadline_at = started + effective_timeout
+                metrics_state["deadline"] = deadline_at
                 # Keep the deadline and tracing scopes inside the streaming
                 # task. Starlette writes each yielded event before the next one.
                 with tracing_context(enabled=False):
                     async with aclosing(adapter.run(body)) as source:
                         iterator = source.__aiter__()
+                        retry_event = asyncio.create_task(retries.get())
                         next_event: asyncio.Task | None = None
                         try:
                             while True:
@@ -808,7 +813,23 @@ class AgentService:
                                 wait_for = (
                                     min(heartbeat_s, remaining) if heartbeat_s > 0 else remaining
                                 )
-                                done, _ = await asyncio.wait({next_event}, timeout=wait_for)
+                                done, _ = await asyncio.wait(
+                                    {next_event, retry_event},
+                                    timeout=wait_for,
+                                    return_when=asyncio.FIRST_COMPLETED,
+                                )
+                                if retry_event in done:
+                                    attempt, reason = retry_event.result()
+                                    retry_event = asyncio.create_task(retries.get())
+                                    if sent_start:
+                                        yield encoder.encode(
+                                            CustomEvent(
+                                                name="model_retry",
+                                                value={"attempt": attempt, "reason": reason},
+                                            )
+                                        )
+                                    if next_event not in done:
+                                        continue
                                 if not done:
                                     if monotonic() >= deadline_at:
                                         raise TimeoutError("run_deadline_exhausted")
@@ -821,6 +842,10 @@ class AgentService:
                                     event = task.result()
                                 except StopAsyncIteration:
                                     break
+                                if event.type in ("TEXT_MESSAGE_CONTENT", "TOOL_CALL_START"):
+                                    metrics_state["output_started"] = True
+                                if event.type == "TOOL_CALL_RESULT":
+                                    metrics_state["output_started"] = False
                                 origin = pop_origin(event) if pop_origin else (None, None, None)
                                 if isinstance(event, (RunFinishedEvent, RunErrorEvent)):
                                     if turn is None:
@@ -1000,9 +1025,12 @@ class AgentService:
                                         )
                                 yield encoder.encode(event)
                         finally:
-                            if next_event is not None and not next_event.done():
+                            retry_event.cancel()
+                            pending = [retry_event]
+                            if next_event is not None:
                                 next_event.cancel()
-                                await asyncio.gather(next_event, return_exceptions=True)
+                                pending.append(next_event)
+                            await asyncio.gather(*pending, return_exceptions=True)
                 if isinstance(terminal, RunFinishedEvent):
                     outcome = terminal.outcome
                     if (
@@ -1248,13 +1276,26 @@ class AgentService:
                         "tool_calls": metrics_state["tool_calls"],
                         "tool_ms": metrics_state["tool_ms"],
                         "tool_stages": list(metrics_state["tool_stages"]),
-                        "retries": 1 if (turn or {}).get("repair_used") else 0,
+                        "retries": metrics_state.get("model_retries", 0)
+                        + int(bool((turn or {}).get("repair_used"))),
                         "heartbeats": heartbeats,
                     }
                 )
             if not sent_start:
                 yield encoder.encode(RunStartedEvent(thread_id=body.thread_id, run_id=body.run_id))
-            yield encoder.encode(RunErrorEvent(code=status, message="Agent run failed."))
+            reason = metrics_state.get("failure_reason")
+            if not reason and error_category in {
+                "evidence_validation_failed",
+                "stream_parity_mismatch",
+                "storage_error",
+                "protocol_error",
+                "run_timeout",
+                "upstream_timeout",
+            }:
+                reason = error_category
+            yield encoder.encode(
+                RunErrorEvent(code=status, message="Agent run failed.", reason=reason)
+            )
 
         async def release():
             if not committed:

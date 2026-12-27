@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import random
 from contextvars import ContextVar
 from copy import deepcopy
 from secrets import token_hex
@@ -29,7 +30,7 @@ from langchain_core.tools import StructuredTool, tool
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.types import interrupt
-from openai import APITimeoutError, OpenAIError
+from openai import APIConnectionError, APITimeoutError, OpenAIError
 from pydantic import BaseModel, ConfigDict, Field, create_model
 from sqlalchemy import Engine
 from sqlalchemy.exc import SQLAlchemyError
@@ -503,7 +504,85 @@ def _build_system_message(base_system, options, *, confirmed=None, inline_citati
     return system
 
 
+_PERMANENT_CODES = {
+    "insufficient_quota",
+    "billing_hard_limit_reached",
+    "context_length_exceeded",
+    "invalid_api_key",
+    "model_not_found",
+    "content_policy_violation",
+    "invalid_request_error",
+}
+
+
+def _model_failure(error):
+    status, code, kind = safe_error_details(error)
+    for token in (code, kind):
+        if token in _PERMANENT_CODES:
+            return token, False
+    if status is not None:
+        return f"http_{status}", status in (408, 425, 429) or 500 <= status < 600
+    if isinstance(error, (APITimeoutError, httpx.TimeoutException)):
+        return "upstream_timeout", True
+    if isinstance(error, (APIConnectionError, httpx.TransportError)):
+        return "upstream_connection", True
+    return "upstream_response", False
+
+
+def _retry_delay(error, attempt):
+    headers = getattr(getattr(error, "response", None), "headers", {})
+    hint = headers.get("retry-after", "")
+    if hint.isdigit() and len(hint) <= 6:
+        return float(hint)
+    return 0.25 * 2**attempt * random.uniform(0.9, 1.1)
+
+
 async def _invoke_model_with_stop(call_factory, model_label):
+    # Retry only the current model call, never the graph or its tool effects.
+    metrics = run_metrics.get()
+    stop = run_stop.get()
+    for attempt in range(5):
+        if stop and stop.is_set():
+            raise asyncio.CancelledError
+        try:
+            return await _invoke_model_once(call_factory, model_label)
+        except (OpenAIError, httpx.HTTPError, ValueError) as error:
+            reason, transient = _model_failure(error)
+            timeout = reason == "upstream_timeout"
+            if metrics is not None:
+                metrics["failure_reason"] = reason
+            if (
+                metrics is None
+                or "retry_queue" not in metrics
+                or not transient
+                or attempt >= 4
+                or metrics.get("output_started")
+                or (stop and stop.is_set())
+            ):
+                if metrics is not None:
+                    metrics["error_category"] = "upstream_timeout" if timeout else "model_error"
+                if timeout:
+                    raise UpstreamTimeoutError("upstream_read_timeout") from None
+                raise RuntimeError("model_request_failed") from None
+            delay = _retry_delay(error, attempt)
+            if delay >= metrics["deadline"] - monotonic():
+                metrics["error_category"] = "model_error"
+                raise RuntimeError("model_request_failed") from None
+            metrics["model_retries"] = metrics.get("model_retries", 0) + 1
+            metrics["retry_queue"].put_nowait((attempt + 1, reason))
+            if stop is None:
+                await asyncio.sleep(delay)
+            else:
+                try:
+                    await asyncio.wait_for(stop.wait(), delay)
+                except TimeoutError:
+                    pass
+                else:
+                    raise asyncio.CancelledError
+            metrics.pop("failure_reason", None)
+
+
+async def _invoke_model_once(call_factory, model_label):
     started = monotonic()
     metrics = run_metrics.get()
     if metrics is not None:
@@ -524,22 +603,7 @@ async def _invoke_model_with_stop(call_factory, model_label):
             if not model_call.done():
                 model_call.cancel()
             await asyncio.gather(model_call, stopping, return_exceptions=True)
-    except (APITimeoutError, httpx.TimeoutException) as error:
-        if metrics is not None:
-            metrics["error_category"] = "upstream_timeout"
-        status, err_code, err_type = safe_error_details(error)
-        logger.warning(
-            "board_agent model=%s model_error=upstream_timeout error=%s status=%s code=%s type=%s",
-            model_label,
-            type(error).__name__,
-            status,
-            err_code,
-            err_type,
-        )
-        raise UpstreamTimeoutError("upstream_read_timeout") from None
     except (OpenAIError, httpx.HTTPError, ValueError) as error:
-        if metrics is not None:
-            metrics["error_category"] = "model_error"
         status, err_code, err_type = safe_error_details(error)
         logger.warning(
             "board_agent model=%s model_error=%s status=%s code=%s type=%s",
@@ -549,7 +613,7 @@ async def _invoke_model_with_stop(call_factory, model_label):
             err_code,
             err_type,
         )
-        raise RuntimeError("model_request_failed") from None
+        raise
     finally:
         provider_ms = round((monotonic() - started) * 1000)
         if metrics is not None:
