@@ -13,7 +13,8 @@ CLOSE_TIMEOUT_SECONDS = 5.0
 
 
 def install(app, proxy_upstream):
-    @app.api_route("/powersync/{path:path}", methods=["GET", "POST"])
+    @app.get("/powersync/{path:path}")
+    @app.post("/powersync/{path:path}")
     async def sync_proxy(path: str, request: Request):
         # Fixed container upstream; no caller-supplied host or DSM credentials.
         client = httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(90, connect=5))

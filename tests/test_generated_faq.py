@@ -508,10 +508,15 @@ def reader_bundle(db, tmp_path):
         pytest.skip("Local corpus has no Exploding Kittens")
     direct = plan_library(source, [GAME])
     raw = generated(direct)
-    expected = json.dumps(
-        json.loads(PAYLOAD), sort_keys=True, ensure_ascii=False, separators=(",", ":")
-    ).encode("utf-8")
-    assert raw == expected
+    # The real library can add entries independently of the frozen unit fixture.
+    data = json.loads(raw)
+    baseline = json.loads(PAYLOAD)
+    assert data["game_id"] == baseline["game_id"]
+    assert data["schema_version"] == baseline["schema_version"]
+    items = {item["id"]: item for item in data["items"]}
+    assert data["item_count"] == len(data["items"]) == len(items)
+    for sample in baseline["items"]:
+        assert items[sample["id"]] == sample
     assert generated(plan_library(source, [GAME])) == raw
     bundle = tmp_path / "bundle"
     v2.compile_v2_bundle(source, bundle, selected=[GAME])
@@ -540,7 +545,11 @@ def test_real_reader_bundle(catalog, reader_bundle):
 
 def test_faq_citation_lifecycle(db, reader_bundle):
     bundle, record, store, raw = reader_bundle
-    items = {item["id"]: item for item in json.loads(raw)["items"]}
+    items = {
+        item["id"]: item
+        for item in json.loads(raw)["items"]
+        if item["authority"] == "official" and record["chunks"][item["id"]]["ai_enabled"]
+    }
     options = rs.RuleQuery(edition_id=GAME)
     result = rs.read_sections(db.runtime, options, list(items))
     rev = result["revision"]
@@ -586,18 +595,26 @@ def test_faq_citation_lifecycle(db, reader_bundle):
         publish_library(db.migrator, draft["batch_id"], store)
 
     record["chunks"]["faq.defuse-attack"]["content"] += " 新版。"
-    record["reader_faq"]["items"][0]["body_markdown"] += " 新版。"
+    target = next(i for i in record["reader_faq"]["items"] if i["id"] == "faq.defuse-attack")
+    target["body_markdown"] += " 新版。"
     republish()
     latest = rs.read_sections(db.runtime, options, list(items))["citations"]
     assert latest[0]["fileSha256"] != citations[0]["fileSha256"]
     pinned = rs.RuleQuery(**scope)
     assert rs.read_sections(db.runtime, pinned, list(items))["citations"] == citations
     assert rs.revalidate_citations(db.runtime, scope, citations)
+    reader_docs = set()
+    for item in record["reader_faq"]["items"]:
+        chunk = record["chunks"][item["id"]]
+        reader_docs.add(chunk["doc"])
+        chunk["reader"] = False
     for doc in record["game"]["rule_docs"]:
-        if doc["id"] == "official-faq-unknown":
+        if doc["id"] in reader_docs:
             doc["publish_reader_doc"] = False
+    for image in record["game"]["media"]:
+        if image["role"] == "faq_inline" and not image.get("expansion_id"):
+            image["publish_file"] = False
     record["reader_faq"] = None
-    record["chunks"]["faq.defuse-attack"]["reader"] = False
     republish()
     assert not rs.revalidate_citations(db.runtime, scope, citations)
     fallback = rs.read_sections(db.runtime, pinned, list(items))["citations"]
@@ -658,32 +675,15 @@ def test_faq_agent_replay(db, reader_bundle, monkeypatch):
 
 def test_illustrated_reader_and_ruling_permissions(db, catalog, reader_bundle):
     bundle, record, store, _ = reader_bundle
-    from app_data_service.modules.board_game_agent.generated_faq import source_row
-
     game = record["game"]
-    sources = {r["id"]: r for r in game["sources"]}
-    picture = next(x for x in game["media"] if x["role"] == "faq_inline")
-    picture.update(visibility="public", publish_file=True)
+    picture = next(x for x in game["media"] if x["id"] == "defuse-draw-01")
+    assert picture["publish_file"]
     payload = record["reader_faq"]
-    example = json.loads((FIXTURES / "fixture.v2.json").read_bytes())
-    for x in example["items"]:
-        row = record["chunks"][x["id"]]
-        doc = next(d for d in game["rule_docs"] if d["id"] == row["doc"])
-        row.update(reader=True, visibility="public")
-        doc.update(publish_reader_doc=True, visibility="public")
-        question, body = row["content"].removeprefix("**问**：").split("\n\n**答**：")
-        ref = row["evidence_refs"][0]
-        if x["images"]:
-            body += "\n\n![拆除牌规则说明](faq-image:defuse-draw-01)"
-            x["images"][0]["file_sha256"] = picture["sha256"]
-        x.update(
-            order=len(payload["items"]) + 1,
-            question=question,
-            body_markdown=body,
-            sources=[source_row(ref, sources[ref["source_id"]])],
-        )
-        payload["items"].append(x)
-    payload["item_count"] = 3
+    key = "faq.community-57639"
+    row = record["chunks"][key]
+    doc = next(d for d in game["rule_docs"] if d["id"] == row["doc"])
+    community = next(x for x in payload["items"] if x["id"] == key)
+    assert not row["ai_enabled"]
 
     def publish():
         plan = build_plan(bundle, record)
@@ -693,7 +693,6 @@ def test_illustrated_reader_and_ruling_permissions(db, catalog, reader_bundle):
         return rs.pin_revision(db.runtime)
 
     revision = publish()
-    key = "faq.community-57639"
     opt = rs.RuleQuery(edition_id=GAME, answer_mode="library_all")
     assert not rs.read_sections(db.runtime, opt, [key])["citations"]
     url = (
@@ -720,11 +719,15 @@ def test_illustrated_reader_and_ruling_permissions(db, catalog, reader_bundle):
         assert rs.pin_revision(db.runtime) == revision
         assert client.get(url + picture["sha256"]).status_code == 200
         record["chunks"]["faq.defuse-draw"]["reader"] = False
-        payload["items"].pop(1)
-        payload["item_count"] = 2
-        payload["items"][-1].update(
-            order=2, content_processing="faithful", content_origin="local_translation"
-        )
+        payload["items"] = [x for x in payload["items"] if x["id"] != "faq.defuse-draw"]
+        payload["item_count"] = len(payload["items"])
+        for order, item in enumerate(payload["items"], 1):
+            item["order"] = order
+            sibling = record["chunks"][item["id"]]
+            if sibling["doc"] == row["doc"]:
+                # Origin belongs to the document. Only the target gets AI permission.
+                sibling["content_origin"] = item["content_origin"] = "local_translation"
+        community.update(content_processing="faithful", content_origin="local_translation")
         row.update(
             ai_enabled=True, content_origin="local_translation", content_processing="faithful"
         )

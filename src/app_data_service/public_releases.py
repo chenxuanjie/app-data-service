@@ -191,7 +191,8 @@ def install(router, runtime, prefix):
             raise HTTPException(404, "release_not_published")
         return JSONResponse(manifest(row), headers={"Cache-Control": "no-store"})
 
-    @router.api_route(prefix + "/releases/artifacts/{artifact}", methods=["GET", "HEAD"])
+    @router.get(prefix + "/releases/artifacts/{artifact}")
+    @router.head(prefix + "/releases/artifacts/{artifact}")
     async def download(artifact: str, app_id: Application):
         match = re.fullmatch(r"([a-f0-9]{64})\.(apk|exe)", artifact)
         if not match:

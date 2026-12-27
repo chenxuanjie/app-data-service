@@ -429,7 +429,8 @@ def install(router, runtime):
                 "encoding": row["encoding"],
             }
 
-    @router.api_route(PREFIX + "/resources/{resource_id}/content", methods=["GET", "HEAD"])
+    @router.get(PREFIX + "/resources/{resource_id}/content")
+    @router.head(PREFIX + "/resources/{resource_id}/content")
     def content(
         resource_id: str,
         request: Request,

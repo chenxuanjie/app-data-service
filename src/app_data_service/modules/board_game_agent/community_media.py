@@ -31,7 +31,10 @@ MEDIA_ID_RE = re.compile(r"^m[a-f0-9]{32}$")
 STORAGE_KEY_RE = re.compile(r"^(full|thumb)/([a-f0-9]{2})/([a-f0-9]{64})\.webp$")
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
-MAX_IMAGE_PIXELS = 40_000_000
+# One decoder per 1 GiB API worker. Bound both decoded canvas and retained frames.
+MAX_IMAGE_PIXELS = 24_000_000
+MAX_ANIMATED_PIXELS = 24_000_000
+MAX_ANIMATED_CANVAS = 4_000_000
 MAX_FULL_EDGE = 2048
 MAX_THUMB_EDGE = 480
 MAX_ANIMATED_EDGE = 800
@@ -79,8 +82,10 @@ def _normalize_mode(image: Image.Image) -> Image.Image:
 def _encode_static_webp(
     image: Image.Image, *, max_edge: int, quality: int
 ) -> tuple[bytes, int, int]:
-    work = image.copy()
-    work.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+    work = image
+    if max(image.size) > max_edge:
+        work = image.copy()
+        work.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
     output = io.BytesIO()
     # Intentionally omit exif/icc_profile/xmp so GPS and camera metadata are stripped.
     work.save(output, format="WEBP", quality=quality, method=4)
@@ -104,15 +109,21 @@ def process_image(raw: bytes) -> ProcessedMedia:
             if source.width * source.height > MAX_IMAGE_PIXELS:
                 raise HTTPException(422, "media_dimensions_too_large")
 
-            is_animated = bool(getattr(source, "is_animated", False)) and (
-                getattr(source, "n_frames", 1) > 1
-            )
-            if is_animated:
+            # Avoid counting every GIF frame before applying the decode budget.
+            if getattr(source, "is_animated", False):
+                if source.width * source.height > MAX_ANIMATED_CANVAS:
+                    raise HTTPException(422, "media_dimensions_too_large")
+                decoded_pixels = 0
                 frames: list[Image.Image] = []
                 durations: list[int] = []
                 for idx, frame in enumerate(ImageSequence.Iterator(source)):
-                    if idx >= MAX_ANIMATED_FRAMES:
-                        break
+                    decoded_pixels += frame.width * frame.height
+                    if (
+                        idx >= MAX_ANIMATED_FRAMES
+                        or decoded_pixels > MAX_ANIMATED_PIXELS
+                        or frame.width * frame.height > MAX_ANIMATED_CANVAS
+                    ):
+                        raise HTTPException(422, "media_animation_too_large")
                     copied = frame.convert("RGBA")
                     copied.thumbnail(
                         (MAX_ANIMATED_EDGE, MAX_ANIMATED_EDGE), Image.Resampling.LANCZOS
@@ -143,10 +154,16 @@ def process_image(raw: bytes) -> ProcessedMedia:
                     frames[0], max_edge=MAX_THUMB_EDGE, quality=78
                 )
             else:
-                transposed = ImageOps.exif_transpose(source)
-                if transposed.width * transposed.height > MAX_IMAGE_PIXELS:
-                    raise HTTPException(422, "media_dimensions_too_large")
-                clean = _normalize_mode(transposed)
+                # thumbnail uses JPEG draft decoding. Resize before EXIF conversion
+                # so rotation and color conversion only copy the bounded canvas.
+                if source.mode in ("P", "1"):
+                    clean = _normalize_mode(source)
+                else:
+                    clean = source
+                clean.thumbnail((MAX_FULL_EDGE, MAX_FULL_EDGE), Image.Resampling.LANCZOS)
+                ImageOps.exif_transpose(clean, in_place=True)
+                if clean.mode not in ("RGB", "RGBA"):
+                    clean = _normalize_mode(clean)
                 full_bytes, width, height = _encode_static_webp(
                     clean, max_edge=MAX_FULL_EDGE, quality=84
                 )
@@ -278,7 +295,7 @@ class _UploadLimiter:
 
 
 def install(router, runtime) -> None:
-    uploads = asyncio.Semaphore(4)
+    uploads = asyncio.Semaphore(1)
     limiter = _UploadLimiter()
     last_cleanup = 0.0
 
@@ -353,7 +370,8 @@ def install(router, runtime) -> None:
         finally:
             uploads.release()
 
-    @router.api_route(PREFIX + "/community/media/{media_id}", methods=["GET", "HEAD"])
+    @router.get(PREFIX + "/community/media/{media_id}")
+    @router.head(PREFIX + "/community/media/{media_id}")
     def read_media(
         media_id: str,
         request: Request,

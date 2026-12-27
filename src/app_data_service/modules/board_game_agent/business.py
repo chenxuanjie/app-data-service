@@ -9,7 +9,7 @@ from typing import Literal
 
 import sqlalchemy as sa
 from fastapi import HTTPException
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy.dialects.postgresql import distinct_on, insert
 
 from app_data_service.models import Dataset, User
@@ -154,8 +154,17 @@ def visible_dataset(connection, dataset_id):
         raise HTTPException(404, "dataset_unavailable")
 
 
-def receipt(connection, actor, identifier, payload, apply):
-    return apply_once(connection, receipts, actor, identifier, payload, apply, lock_key=713)
+def receipt(connection, actor, identifier, payload, apply, *, legacy_payload=None):
+    return apply_once(
+        connection,
+        receipts,
+        actor,
+        identifier,
+        payload,
+        apply,
+        lock_key=713,
+        legacy_payload=legacy_payload,
+    )
 
 
 def upload(connection, actor, body):
@@ -252,6 +261,26 @@ class CommunityCommand(Record):
     media_ids: list[str] = Field(default_factory=list, max_length=9)
     is_spoiler: bool = False
     vote: Literal[-1, 0, 1] = 0
+
+    @model_validator(mode="before")
+    @classmethod
+    def upgrade_legacy_like(cls, value):
+        if not isinstance(value, dict) or ("active" not in value and value.get("action") != "like"):
+            return value
+        data = value.copy()
+        active = data.pop("active", False)
+        if type(active) is not bool or data.keys() & {
+            "media_ids",
+            "vote",
+            "mentions",
+            "is_spoiler",
+        }:
+            raise ValueError("Invalid legacy comment command")
+        if data.get("action") == "like":
+            data.update(action="vote", vote=int(active))
+        elif active or data.get("action") not in ("publish", "delete"):
+            raise ValueError("Unexpected legacy active flag")
+        return data
 
     @field_validator("media_ids")
     @classmethod
@@ -450,7 +479,23 @@ def community_command(connection, actor, body: CommunityCommand):
     payload = body.model_dump()
     if not body.mentions:
         payload.pop("mentions")  # Preserve the receipt fingerprint for pre-upgrade queues.
-    return receipt(connection, actor, body.id, payload, apply)
+    # The offline client upgrades like/active to vote/0..1 before replaying.
+    # Only requests exactly representable by the old schema may use that digest.
+    legacy = None
+    if (
+        not body.mentions
+        and not body.media_ids
+        and not body.is_spoiler
+        and (
+            (body.action in ("publish", "delete") and body.vote == 0)
+            or (body.action == "vote" and body.vote in (0, 1))
+        )
+    ):
+        legacy = {k: v for k, v in payload.items() if k not in ("vote", "is_spoiler", "media_ids")}
+        legacy["active"] = body.vote == 1
+        if body.action == "vote":
+            legacy["action"] = "like"
+    return receipt(connection, actor, body.id, payload, apply, legacy_payload=legacy)
 
 
 def _encode_cursor(values: list) -> str:
