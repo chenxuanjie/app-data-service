@@ -1061,3 +1061,77 @@ def test_faq_markdown_stays_archived_even_with_reader_permission(tmp_path):
     assert by_id_priv["ek:rule:official-faq"]["document_type"] == "faq"
     assert by_id_priv["ek:rule:official-faq"]["visibility"] == "archive"
     assert not any(b["kind"] == "faq" for b in plan_priv.rows[m.bindings.name])
+
+
+def test_unique_expansion_names():
+    rows = [
+        {
+            "expansion_id": "blue-moon",
+            "titles": {"en": "Blue Moon", "zhHans": "蓝月"},
+            "aliases": ["月亮", "共同"],
+        },
+        {"expansion_id": "art", "titles": {"en": "Art", "zhHans": "蓝月之城"}, "aliases": ["共同"]},
+    ]
+    match = rule_search._named_expansion
+    assert match("BLUE_MOON", rows) == "blue-moon"
+    assert match("蓝月之城", rows) == "art"
+    assert match("start", rows) is None
+    assert match("共同", rows) is None
+    assert match("月亮和 Art", rows) is None
+
+
+def test_question_scope_rollout():
+    assert rule_search.QUESTION_SCOPE_EDITIONS == {
+        "splendor",
+        "7-wonders-duel",
+        "seven-wonders-duel",
+    }
+    assert not rule_search.question_filters(object(), "splendor-duel", 1, "只按基础版", ["a"], {})
+
+
+def test_named_inquiry_pins_only_question_scope(db, tmp_path, monkeypatch):
+    monkeypatch.setattr(rule_search, "QUESTION_SCOPE_EDITIONS", {"first"})
+    import asyncio
+
+    from app_data_service.modules.board_game_agent import rule_agent
+
+    _, store, plan = prepare(tmp_path)
+    row = next(x for x in plan.rows[m.expansions.name] if x["expansion_id"] == "a")
+    row.update(titles={"zhHans": "蓝月", "en": "Blue Moon"}, aliases=["月亮"])
+    revision = publish(db, plan, store)
+    tools = {item.name: item for item in rule_agent.create_rule_tools(db.runtime)}
+
+    def resolve(text, enabled=(), **filters):
+        return rule_search.question_filters(db.runtime, "first", revision, text, enabled, filters)
+
+    assert resolve("What if I add Blue Moon?")["query_expansion_ids"] == ["a"]
+    assert not resolve("不加蓝月时如何获胜？")
+    assert resolve("蓝月与基础规则有什么不同？")["intent"] == "compare"
+    assert resolve("只按基础版怎么玩？", ["a", "b"])["excluded_expansion_ids"] == ["a", "b"]
+    assert resolve("不算蓝月时规则是什么？", ["a", "b"])["excluded_expansion_ids"] == ["a"]
+    assert not resolve("蓝月怎么玩？", ["a"])
+    assert not resolve("这局如何获胜？")
+    assert not resolve("蓝月怎么玩？", intent="exclude", excluded_expansion_ids=["a"])
+
+    async def scenario():
+        turn = {
+            "options": {"edition_id": "first", "enabled_expansion_ids": ["b"]},
+            "question": "这局不加扩展，只想了解月亮如何获胜？",
+            "evidence_namespace": "tmp",
+        }
+        token = rule_agent.run_rules.set(turn)
+        try:
+            found = await tools["search_game_rules"].ainvoke({"query": "setup", "intent": "ruling"})
+            assert found["data"]["groups"][0]["expansion_ids"] == ("a",)
+            assert turn["scope"]["intent"] == "inquiry"
+            assert turn["options"]["enabled_expansion_ids"] == ["b"]
+            toc = await tools["get_rule_toc"].ainvoke({})
+            assert toc["data"]["groups"] == found["data"]["groups"]
+            switch = await tools["get_rule_toc"].ainvoke(
+                {"intent": "inquiry", "query_expansion_ids": ["b"]}
+            )
+            assert switch["code"] == "rule_scope_already_pinned"
+        finally:
+            rule_agent.run_rules.reset(token)
+
+    asyncio.run(scenario())

@@ -50,6 +50,16 @@ def _test_publication(archive):
 def _run_case(db, edition, revision, case):
     context = dict(case.get("context", {}))
     context.pop("player_count", None)
+    context.update(
+        rule_search.question_filters(
+            db.runtime,
+            edition,
+            revision,
+            case["query"],
+            context.get("enabled_expansion_ids", []),
+            context,
+        )
+    )
     options = rule_search.RuleQuery(
         edition_id=edition,
         answer_mode=case.get("mode", "official_only"),
