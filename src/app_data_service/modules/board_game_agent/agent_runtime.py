@@ -328,7 +328,7 @@ async def _confirm_rule_turn(request, handler):
                         "cannot support a ruling."
                     )
                 ),
-                tool_choice=FINALIZE,
+                tool_choice=None,
             )
         )
         calls = [call for message in repaired.result for call in getattr(message, "tool_calls", ())]
@@ -441,7 +441,9 @@ def _build_system_message(base_system, options, *, confirmed=None, inline_citati
                 "including via web searches. If asked about an inactive expansion, ask the "
                 "player to select it in the app first. "
                 "Unmarked printings are references, and explicit unknown "
-                "printings require calling search_game_rules first and then clarification. "
+                "printings require calling search_game_rules first, then calling "
+                "finalize_rule_evidence with answer_status='insufficient' or 'clarify' "
+                "and empty used_evidence_ids before asking for clarification. "
                 "Apply only supported overrides. If competing effects might apply, inspect their "
                 "conditions and report conflicts with both sources or ask for missing facts. "
                 "Call finalize_rule_evidence with the actual evidence IDs before writing a ruling; "
@@ -731,7 +733,21 @@ async def _client_tool_capability(request, handler):
     if turn and turn.get("repair_used") and turn.get("required") and not turn.get("final"):
         tools = [rule_tool for rule_tool in tools if rule_tool.name == FINALIZE]
         if tools:
-            tool_choice = FINALIZE
+            # Thinking-enabled models reject tool_choice="specified"/"required" with HTTP 400;
+            # restricting tools to [FINALIZE] plus an explicit repair instruction preserves
+            # strict validation in _confirm_rule_turn without breaking thinking models.
+            tool_choice = None
+            base_text = system.content if isinstance(system.content, str) else SYSTEM_PROMPT
+            if "Call finalize_rule_evidence now." not in base_text:
+                system = SystemMessage(
+                    content=(
+                        base_text
+                        + " Call finalize_rule_evidence now. Confirm only evidence actually used. "
+                        "Use conflict citing every relevant conflicting side when unresolved "
+                        "same-scope evidence conflicts, or clarify/insufficient if the material "
+                        "cannot support a ruling."
+                    )
+                )
 
     request = request.override(
         messages=messages,
