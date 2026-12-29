@@ -629,12 +629,17 @@ def test_interactions_directory_location_and_inbox(media_env, db):
 
     send(bob, "publish", root, body="root")
     send(bob, "publish", "c" + uuid4().hex, parent_id=root, body="my own reply")
+    send(bob, "vote", root, vote=1)
+    assert not inbox(bob)
     send(alice, "vote", root, vote=1)
+    (like_notice,) = inbox(bob)
+    assert like_notice["kind"] == "like" and like_notice["excerpt"] == "root"
+    send(alice, "vote", root, vote=0)
     assert not inbox(bob)
     send(alice, "publish", reply, parent_id=root, body="😀 @雪", mentions=[mention])
     assert not inbox(alice)
     (notice,) = inbox(bob)
-    assert notice["kind"] == "reply"
+    assert notice["kind"] == "reply" and notice["parent_excerpt"] == "root"
 
     def mark(user):
         return client.post(
@@ -748,3 +753,178 @@ def test_decode_budgets_and_orientation(monkeypatch):
     with pytest.raises(HTTPException) as error:
         media.process_image(_png_bytes())
     assert error.value.detail == "media_dimensions_too_large"
+
+
+def test_vote_notifications_like_dislike_switch_cancel_and_privacy(db):
+    gen = authenticated_fixture.__wrapped__(db)
+    client, dsm_fixture, _, _ = next(gen)
+    try:
+        alice, bob = login(client, "alice"), login(client, "bob")
+        dsm_fixture.seed += 10
+        carol = login(client, "carol")
+        assert len({alice["user_id"], bob["user_id"], carol["user_id"]}) == 3
+        base = BASE + "/community"
+        game = "vote-notices"
+        root = "c" + uuid4().hex
+
+        def inbox(user):
+            with user_transaction(db.runtime, user["user_id"], app_id="board_game_agent") as c:
+                return (
+                    c.exec_driver_sql(
+                        "SELECT * FROM board_game_agent.community_notifications "
+                        "ORDER BY created_at DESC, id DESC"
+                    )
+                    .mappings()
+                    .all()
+                )
+
+        def send(user, action, cid, **kwargs):
+            res = _cmd(client, user, action=action, comment_id=cid, game_slug=game, **kwargs)
+            assert res.status_code == 200, res.text
+
+        assert (
+            client.post(
+                base + "/players/me", headers=auth(alice), json={"nickname": "阿歪"}
+            ).status_code
+            == 200
+        )
+        send(bob, "publish", root, body="两人局前期抢奇迹太上头了")
+
+        # Self vote produces no notification.
+        send(bob, "vote", root, vote=-1)
+        assert not inbox(bob)
+
+        # Dislike (middle finger) creates a recipient-only notification with nickname & excerpt.
+        send(alice, "vote", root, vote=-1)
+        assert not inbox(alice)
+        assert not inbox(carol)
+        (n1,) = inbox(bob)
+        assert n1["kind"] == "dislike"
+        assert n1["actor_name"] == "阿歪"
+        assert n1["excerpt"] == "两人局前期抢奇迹太上头了"
+        assert n1["read_at"] is None
+
+        # Mark read; replaying the same vote does not reset read_at.
+        assert (
+            client.post(
+                base + "/notifications/read", headers=auth(bob), json={"ids": [str(n1["id"])]}
+            ).json()["updated"]
+            == 1
+        )
+        send(alice, "vote", root, vote=-1)
+        (still_read,) = inbox(bob)
+        assert still_read["read_at"] is not None
+
+        # Switching dislike -> like updates the same row in place and marks it unread again.
+        send(alice, "vote", root, vote=1)
+        (switched,) = inbox(bob)
+        assert switched["id"] == n1["id"]
+        assert switched["kind"] == "like"
+        assert switched["read_at"] is None
+
+        # Another user voting on the same comment creates a distinct row (no unique collision).
+        send(carol, "vote", root, vote=-1)
+        rows = inbox(bob)
+        assert len(rows) == 2
+        assert {r["kind"] for r in rows} == {"like", "dislike"}
+
+        # Marking the target comment as spoiler clears excerpt across vote & reply notices.
+        reply = "c" + uuid4().hex
+        send(carol, "publish", reply, parent_id=root, body="确实上头")
+        reply_notice = [r for r in inbox(bob) if r["kind"] == "reply"][0]
+        assert reply_notice["parent_excerpt"] == "两人局前期抢奇迹太上头了"
+        send(bob, "edit", root, body="剧透结局", is_spoiler=True)
+        for row in inbox(bob):
+            if row["comment_id"] == root:
+                assert row["excerpt"] == ""
+            elif row["comment_id"] == reply:
+                assert row["parent_excerpt"] == ""
+
+        # Cancelling vote deletes only that voter's notification.
+        send(alice, "vote", root, vote=0)
+        assert all(r["actor_name"] != "阿歪" for r in inbox(bob))
+
+        # Deleting the comment removes its vote notices and clears child reply parent_excerpt.
+        send(bob, "delete", root)
+        assert all(r["comment_id"] != root for r in inbox(bob))
+    finally:
+        try:
+            next(gen)
+        except StopIteration:
+            pass
+
+
+def test_preferences_activity_read_watermarks_are_monotonic(media_env, db):
+    client, _ = media_env
+    alice = login(client, "alice")
+    dataset_id = alice["dataset_id"]
+
+    def upload_pref(record, changed_fields=None):
+        mutation = {
+            "id": str(uuid4()),
+            "entity": "preferences",
+            "record_id": "profile",
+            "record": {"id": "profile", **record},
+        }
+        if changed_fields is not None:
+            mutation["changed_fields"] = changed_fields
+        res = client.post(
+            BASE + "/sync/upload",
+            headers=auth(alice),
+            json={"dataset_id": dataset_id, "mutations": [mutation]},
+        )
+        assert res.status_code == 200, res.text
+        return res.json()
+
+    def read_pref():
+        with user_transaction(db.runtime, alice["user_id"], app_id="board_game_agent") as c:
+            return (
+                c.exec_driver_sql(
+                    "SELECT nickname, activity_read_catalog_revision, activity_read_at "
+                    "FROM board_game_agent.preferences WHERE id = 'profile'"
+                )
+                .mappings()
+                .one()
+            )
+
+    upload_pref(
+        {
+            "activity_read_catalog_revision": 32,
+            "activity_read_at": "2026-12-29T10:00:00Z",
+        },
+        changed_fields=["activity_read_catalog_revision", "activity_read_at"],
+    )
+    row = read_pref()
+    assert row["activity_read_catalog_revision"] == 32
+    assert row["activity_read_at"].isoformat().startswith("2026-12-29T10:00:00")
+
+    # Older offline device cannot regress either watermark.
+    upload_pref(
+        {
+            "activity_read_catalog_revision": 28,
+            "activity_read_at": "2026-12-28T09:00:00Z",
+        },
+        changed_fields=["activity_read_catalog_revision", "activity_read_at"],
+    )
+    row = read_pref()
+    assert row["activity_read_catalog_revision"] == 32
+    assert row["activity_read_at"].isoformat().startswith("2026-12-29T10:00:00")
+
+    # Legacy full preference upload without watermark fields preserves server watermarks.
+    upload_pref({"nickname": "Shane"})
+    row = read_pref()
+    assert row["nickname"] == "Shane"
+    assert row["activity_read_catalog_revision"] == 32
+    assert row["activity_read_at"].isoformat().startswith("2026-12-29T10:00:00")
+
+    # Higher values advance cleanly.
+    upload_pref(
+        {
+            "activity_read_catalog_revision": 35,
+            "activity_read_at": "2026-12-29T14:30:00Z",
+        },
+        changed_fields=["activity_read_catalog_revision", "activity_read_at"],
+    )
+    row = read_pref()
+    assert row["activity_read_catalog_revision"] == 35
+    assert row["activity_read_at"].isoformat().startswith("2026-12-29T14:30:00")

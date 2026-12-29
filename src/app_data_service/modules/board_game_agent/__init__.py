@@ -39,7 +39,8 @@ definition = ApplicationDefinition(
     | {
         "board_private_notifications": {
             "auto_subscribe": True,
-            "query": "SELECT id,comment_id,game_slug,kind,actor_name,excerpt,created_at,read_at "
+            "query": "SELECT id,comment_id,game_slug,kind,actor_name,"
+            "excerpt,parent_excerpt,created_at,read_at "
             "FROM board_game_agent.community_notifications "
             "WHERE auth.parameter('app_id')='board_game_agent' "
             "AND auth.parameter('sync_scope') IS NULL AND recipient_user_id=auth.user_id()",
