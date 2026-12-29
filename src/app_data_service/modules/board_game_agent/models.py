@@ -58,6 +58,8 @@ preferences = personal(
     sa.Column("account_ai_model", sa.Text, nullable=False, server_default=""),
     sa.Column("account_ai_reasoning_effort", sa.Text, nullable=False, server_default="low"),
     sa.Column("account_ai_response_speed", sa.Text, nullable=False, server_default="standard"),
+    sa.Column("activity_read_catalog_revision", sa.BigInteger, nullable=False, server_default="0"),
+    sa.Column("activity_read_at", sa.DateTime(timezone=True)),
 )
 conversations = personal(
     "conversations",

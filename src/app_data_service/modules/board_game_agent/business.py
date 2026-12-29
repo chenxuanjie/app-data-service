@@ -96,6 +96,8 @@ class Preference(Record):
         "automatic", "none", "low", "medium", "high", "xhigh", "max"
     ] = "low"
     account_ai_response_speed: Literal["automatic", "standard", "fast"] = "standard"
+    activity_read_catalog_revision: int = Field(default=0, ge=0)
+    activity_read_at: AwareDatetime | None = None
 
 
 class Conversation(Record):
@@ -215,6 +217,15 @@ def upload(connection, actor, body):
                     else {key: old[key] for key in Preference.model_fields}
                 )
                 values = {**current, **{key: values[key] for key in mutation.changed_fields}}
+            if mutation.entity == "preferences" and old is not None:
+                values["activity_read_catalog_revision"] = max(
+                    int(old["activity_read_catalog_revision"] or 0),
+                    int(values.get("activity_read_catalog_revision") or 0),
+                )
+                old_read_at = old["activity_read_at"]
+                new_read_at = values.get("activity_read_at")
+                if old_read_at is not None and (new_read_at is None or old_read_at > new_read_at):
+                    values["activity_read_at"] = old_read_at
             version = old["row_version"] + 1 if old else 1
             values.update(
                 dataset_id=body.dataset_id, row_version=version, updated_at=now, deleted_at=None

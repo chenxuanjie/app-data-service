@@ -337,6 +337,71 @@ def install(router, runtime):
                 raise HTTPException(404, "edition_unavailable")
             return detail(c, current, row, locale)
 
+    @router.get(PREFIX + "/notification")
+    def notification(response: Response, revision: int = Query(ge=1, le=2**63 - 1)):
+        """Only expose current public titles. Large publications need counts only."""
+        response.headers["Cache-Control"] = "no-store"
+        with _snapshot(runtime.engine) as (c, current):
+            if current != revision:
+                raise HTTPException(409, "catalog_revision_changed")
+            previous = c.scalar(
+                sa.select(sa.func.max(m.releases.c.revision)).where(m.releases.c.revision < current)
+            )
+            old = m.entries.join(
+                m.editions,
+                sa.and_(
+                    m.entries.c.batch_id == m.editions.c.batch_id,
+                    m.entries.c.edition_id == m.editions.c.id,
+                ),
+            )
+            existed = sa.exists(
+                sa.select(1)
+                .select_from(old)
+                .where(
+                    m.entries.c.revision == previous,
+                    m.entries.c.edition_id == m.changes.c.edition_id,
+                    m.editions.c.enabled,
+                )
+            )
+            action = sa.case(
+                (m.changes.c.kind == "unpublish", "disabled"), (existed, "modified"), else_="added"
+            ).label("action")
+            changes = (
+                sa.select(m.changes.c.edition_id, action)
+                .where(m.changes.c.revision == current)
+                .subquery()
+            )
+            counts = dict(
+                c.execute(
+                    sa.select(changes.c.action, sa.func.count()).group_by(changes.c.action)
+                ).all()
+            )
+            items = []
+            if sum(counts.values()) <= 5:
+                for eid, kind in c.execute(sa.select(changes).order_by(changes.c.edition_id)):
+                    if kind == "disabled":
+                        continue
+                    row = edition_row(c, current, eid)
+                    if row:
+                        title = c.scalar(
+                            sa.select(m.texts.c.title)
+                            .where(
+                                m.texts.c.batch_id == row["batch_id"], m.texts.c.edition_id == eid
+                            )
+                            .order_by(
+                                sa.case(
+                                    (m.texts.c.locale == "zhHans", 0),
+                                    (m.texts.c.locale == "en", 1),
+                                    else_=2,
+                                ),
+                                m.texts.c.locale,
+                            )
+                            .limit(1)
+                        )
+                        if title:
+                            items.append({"id": eid, "kind": kind, "title": title[:120]})
+            return {"revision": current, "counts": counts, "items": items}
+
     @router.get(PREFIX + "/changes")
     def changes(
         response: Response,
