@@ -469,6 +469,9 @@ def test_pagination_changes_and_withdrawn_content(db, catalog, tmp_path):
         assert client.head(uri).content == b""
         assert client.get(uri, headers={"If-None-Match": pdf.headers["etag"]}).status_code == 304
         digest = pdf.headers["etag"].strip('"')
+        summary = client.get(BASE + "/notification", params={"revision": v1}).json()
+        assert summary["counts"] == {"added": 2}
+        assert {item["id"] for item in summary["items"]} == {"first", "second"}
         changes = client.get(BASE + "/changes", params={"limit": 1}).json()
         assert changes["through_revision"] == 0 and changes["next_cursor"]
         filename = source / "assets/catalog.json"
@@ -477,6 +480,12 @@ def test_pagination_changes_and_withdrawn_content(db, catalog, tmp_path):
         write_json(filename, data)
         second = import_library(db.migrator, plan_library(source, ["first"]), store)
         v2 = publish_library(db.migrator, second["batch_id"], store)["revision"]
+        assert client.get(BASE + "/notification", params={"revision": v1}).status_code == 409
+        assert client.get(BASE + "/notification", params={"revision": v2}).json() == {
+            "revision": v2,
+            "counts": {"disabled": 1},
+            "items": [],
+        }
         assert v2 > v1
         assert (
             client.get(
@@ -509,7 +518,13 @@ def test_conflicting_drafts_never_overwrite_a_newer_release(db, catalog, tmp_pat
         assert client.get(BASE + "/revision").json()["revision"] == version
     fresh = import_library(db.migrator, plan_library(source), store)
     assert fresh["batch_id"] != b["batch_id"]
-    assert publish_library(db.migrator, fresh["batch_id"], store)["revision"] > version
+    revised = publish_library(db.migrator, fresh["batch_id"], store)["revision"]
+    assert revised > version
+    with catalog(store) as client:
+        notice = client.get(BASE + "/notification", params={"revision": revised}).json()
+        assert notice["counts"] == {"modified": 1}
+        assert [item["id"] for item in notice["items"]] == ["first"]
+        assert all(i["kind"] == "modified" for i in notice["items"])
 
 
 def test_nginx_delivery_is_opt_in_and_still_checks_sql_visibility_and_file_integrity(
