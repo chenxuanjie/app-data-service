@@ -724,6 +724,10 @@ def test_bug15_http_end_to_end_repair_and_exhaustion_with_recovery_parity(monkey
             assert status["usedEvidenceIds"] == eids_a
             assert len(status["citations"]) == 2
             assert service.recent_metrics[-2]["retries"] == 1
+            # Repair call (calls_a[2]) must restrict tools to finalize_rule_evidence without
+            # specifying tool_choice (incompatible with always-thinking models such as k3.2-flash).
+            assert [tool["name"] for tool in calls_a[2]["tools"]] == ["finalize_rule_evidence"]
+            assert calls_a[2].get("tool_choice") in (None, "auto")
 
         async with endpoint(monkeypatch, provider_b) as (client, _):
             cmd = body("conflict-exhaust", thread="t-exhaust")

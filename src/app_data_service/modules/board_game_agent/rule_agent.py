@@ -699,18 +699,6 @@ def create_rule_tools(engine, client=None):
                 if "revision" not in turn:
                     turn["revision"] = await asyncio.to_thread(rules.pin_revision, engine)
                 revision = turn["revision"]
-                if edition_id in rules.QUESTION_SCOPE_EDITIONS:
-                    filters.update(
-                        await asyncio.to_thread(
-                            rules.question_filters,
-                            engine,
-                            edition_id,
-                            revision,
-                            turn.get("question"),
-                            options.get("enabled_expansion_ids", []),
-                            filters,
-                        )
-                    )
             except rules.RuleSearchError as error:
                 turn["last_failure"] = str(error)
                 return failed(str(error), **error.context)
@@ -801,10 +789,7 @@ def create_rule_tools(engine, client=None):
     @tool
     async def get_rule_toc(
         ruleset_id: str | None = None,
-        query_expansion_ids: IDs | None = None,
         include_community: bool | None = None,
-        intent: rules.Intent | None = None,
-        excluded_expansion_ids: IDs | None = None,
     ) -> dict:
         """Fallback list of published section IDs for the bound game.
 
@@ -813,10 +798,7 @@ def create_rule_tools(engine, client=None):
         """
         filters = {
             "ruleset_id": ruleset_id,
-            "query_expansion_ids": query_expansion_ids,
             "include_community": include_community,
-            "intent": intent,
-            "excluded_expansion_ids": excluded_expansion_ids,
         }
         return await read(rules.read_toc, (), filters=filters)
 
@@ -824,28 +806,18 @@ def create_rule_tools(engine, client=None):
     async def search_game_rules(
         query: Annotated[str, Field(min_length=1, max_length=1000)],
         ruleset_ids: IDs | None = None,
-        query_expansion_ids: IDs | None = None,
         include_community: bool | None = None,
         include_strategy: bool | None = None,
-        intent: rules.Intent | None = None,
-        excluded_expansion_ids: IDs | None = None,
     ) -> dict:
         """Primary rule lookup for the bound game.
 
         Returns official rules, companion clauses, and (when allowed by mode)
-        designer/community rulings. Set an intent from the user's actual request.
-        If an expansion filter returns expansion_unavailable or
-        expansion_intent_requires_selection with empty available_expansion_ids,
-        the game has no separate DLC records: retry without intent or expansion
-        IDs to search built-in modules inside the base rulebook.
+        designer/community rulings. Scope is fixed by the player's selection.
         """
         filters = {
             "ruleset_ids": ruleset_ids,
-            "query_expansion_ids": query_expansion_ids,
             "include_community": include_community,
             "include_strategy": include_strategy,
-            "intent": intent,
-            "excluded_expansion_ids": excluded_expansion_ids,
         }
         return await read(rules.search, (query,), filters=filters, required=True)
 

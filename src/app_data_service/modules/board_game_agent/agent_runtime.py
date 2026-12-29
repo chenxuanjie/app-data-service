@@ -46,7 +46,6 @@ from app_data_service.ai.provider import (
 
 from .favorite_rankings import RankingLocale, RankingsUnavailable, read_favorite_rankings
 from .rule_agent import FINALIZE, RULE_TOOLS, consume_repair, create_rule_tools, run_rules
-from .rule_search import QUESTION_SCOPE_EDITIONS
 
 logger = logging.getLogger(__name__)
 
@@ -259,8 +258,7 @@ CLIENT_TOOLS = (
         comment_id=(Text, ...),
     ),
 )
-SET_EXPANSIONS = "set_game_expansions"
-CLIENT_TOOL_NAMES = frozenset(tool.name for tool in CLIENT_TOOLS) | {SET_EXPANSIONS}
+CLIENT_TOOL_NAMES = frozenset(tool.name for tool in CLIENT_TOOLS)
 
 
 @wrap_tool_call
@@ -330,7 +328,7 @@ async def _confirm_rule_turn(request, handler):
                         "cannot support a ruling."
                     )
                 ),
-                tool_choice=FINALIZE,
+                tool_choice=None,
             )
         )
         calls = [call for message in repaired.result for call in getattr(message, "tool_calls", ())]
@@ -401,15 +399,6 @@ def _build_system_message(base_system, options, *, confirmed=None, inline_citati
     edition = options.get("edition_id")
     mode = options.get("answer_mode", "official_only")
     if edition:
-        scope_guidance = (
-            "For questions about a named expansion outside the current game, use inquiry "
-            "on the FIRST lookup, even if the user says it is not in play. The catalog can "
-            "resolve the name from the question. Do not invent IDs. Follow the returned "
-            "groups for subsequent calls, without changing the player's configuration. "
-            "Use compare for distinct requested groups, "
-            if edition in QUESTION_SCOPE_EDITIONS
-            else "Use inquiry only for named expansions, compare for distinct requested groups, "
-        )
         system = SystemMessage(
             content=(
                 SYSTEM_PROMPT
@@ -447,17 +436,14 @@ def _build_system_message(base_system, options, *, confirmed=None, inline_citati
                 "smart_supplement modes, inspect relevant designer and community rulings returned "
                 "alongside official rules, distinguish their authority from official text, and "
                 "include applicable ones in finalize_rule_evidence. "
-                "Non-rule tasks can use app tools normally. Respect the player's actual expansion "
-                "configuration. Use ruling for the configured game and for base-game questions. "
-                "Omit expansion IDs, rule IDs and intent unless the user specifically names one. "
-                "If search_game_rules returns expansion_unavailable or "
-                "expansion_intent_requires_selection with empty available_expansion_ids, "
-                "the content may be built into a compilation rulebook: immediately retry "
-                "search_game_rules without intent or expansion IDs instead of refusing. "
-                + scope_guidance
-                + "and exclude only for explicitly excluded expansion IDs. "
+                "Non-rule tasks can use app tools normally. Only the player can select expansions "
+                "in the app. An empty selection means base game only. Never change this scope, "
+                "including via web searches. If asked about an inactive expansion, ask the "
+                "player to select it in the app first. "
                 "Unmarked printings are references, and explicit unknown "
-                "printings require calling search_game_rules first and then clarification. "
+                "printings require calling search_game_rules first, then calling "
+                "finalize_rule_evidence with answer_status='insufficient' or 'clarify' "
+                "and empty used_evidence_ids before asking for clarification. "
                 "Apply only supported overrides. If competing effects might apply, inspect their "
                 "conditions and report conflicts with both sources or ask for missing facts. "
                 "Call finalize_rule_evidence with the actual evidence IDs before writing a ruling; "
@@ -678,19 +664,6 @@ def _create_final_answer_middleware(base_model: BaseChatModel):
             confirmed=confirmed,
             inline_citations=inline_citations,
         )
-        scope = turn.get("scope") or {}
-        if (
-            options.get("edition_id") in QUESTION_SCOPE_EDITIONS
-            and scope.get("intent") == "inquiry"
-            and set(scope.get("query_expansion_ids", ()))
-            - set(options.get("enabled_expansion_ids", ()))
-        ):
-            system = SystemMessage(
-                content=system.content
-                + " This is a hypothetical expansion inquiry. Briefly state that the "
-                "queried expansion is not active in the current game and the setup is unchanged, "
-                "then answer the rules question for that expansion."
-            )
         configured = _apply_model_options(base_model, options)
         stream_token = token_hex(8)
         revision = confirmed.get("publicationRevision")
@@ -752,7 +725,6 @@ async def _client_tool_capability(request, handler):
             or mode == "smart_supplement"
             and web_search_enabled()
         )
-        and (rule_tool.name != SET_EXPANSIONS or edition and not (turn and turn.get("scope")))
         and (not turn or not (turn.get("final") or turn.get("error")))
     ]
     if not tools:
@@ -761,7 +733,21 @@ async def _client_tool_capability(request, handler):
     if turn and turn.get("repair_used") and turn.get("required") and not turn.get("final"):
         tools = [rule_tool for rule_tool in tools if rule_tool.name == FINALIZE]
         if tools:
-            tool_choice = FINALIZE
+            # Thinking-enabled models reject tool_choice="specified"/"required" with HTTP 400;
+            # restricting tools to [FINALIZE] plus an explicit repair instruction preserves
+            # strict validation in _confirm_rule_turn without breaking thinking models.
+            tool_choice = None
+            base_text = system.content if isinstance(system.content, str) else SYSTEM_PROMPT
+            if "Call finalize_rule_evidence now." not in base_text:
+                system = SystemMessage(
+                    content=(
+                        base_text
+                        + " Call finalize_rule_evidence now. Confirm only evidence actually used. "
+                        "Use conflict citing every relevant conflicting side when unresolved "
+                        "same-scope evidence conflicts, or clarify/insufficient if the material "
+                        "cannot support a ruling."
+                    )
+                )
 
     request = request.override(
         messages=messages,
@@ -824,65 +810,9 @@ def build_agent(
                 (monotonic() - started) * 1000,
             )
 
-    @tool
-    async def set_game_expansions(expansion_ids: list[str], runtime: ToolRuntime) -> dict:
-        """Save an explicit current-game expansion selection. Never use for hypothetical queries."""
-        turn = run_rules.get()
-        if not turn or not _client_enabled(runtime, SET_EXPANSIONS) or turn.get("scope"):
-            return {"status": "failed", "code": "expansion_change_unavailable"}
-        from .rule_search import RuleQuery, RuleSearchError, validate_configuration
-
-        options = turn["options"]
-        try:
-            setting = RuleQuery(
-                edition_id=options["edition_id"],
-                answer_mode=options.get("answer_mode", "official_only"),
-                ruleset_id=options.get("ruleset_id"),
-                enabled_expansion_ids=expansion_ids,
-            )
-            snapshot = await asyncio.to_thread(validate_configuration, engine, setting)
-        except RuleSearchError as error:
-            return {"status": "failed", "code": str(error), "data": error.context}
-        requested = snapshot["enabled_expansion_ids"]
-        arguments = {
-            "edition_id": setting.edition_id,
-            "enabled_expansion_ids": requested,
-            "configuration_version": options.get("configuration_version", 0),
-            "session_id": runtime.context.get("thread_id"),
-        }
-        receipt = interrupt(
-            {
-                "reason": "client_tool",
-                "tool": SET_EXPANSIONS,
-                "tool_call_id": runtime.tool_call_id,
-                "arguments": arguments,
-            }
-        )
-        if receipt.get("status") != "succeeded":
-            return {"status": "failed", "code": "expansion_change_not_saved"}
-        data = receipt.get("data") or {}
-        if (
-            data.get("enabled_expansion_ids") != requested
-            or data.get("edition_id") != setting.edition_id
-            or type(version := data.get("configuration_version")) is not int
-            or version <= arguments["configuration_version"]
-        ):
-            return {"status": "failed", "code": "expansion_change_receipt_invalid"}
-        options["enabled_expansion_ids"] = requested
-        options["configuration_version"] = version
-        return {
-            "status": "succeeded",
-            "code": "game_expansions_updated",
-            "data": {
-                **arguments,
-                "configuration_version": version,
-                "added_dependencies": sorted(set(requested) - set(expansion_ids)),
-            },
-        }
-
     tools = [get_favorite_rankings]
     if client_tools:
-        tools.extend((*CLIENT_TOOLS, set_game_expansions, *create_rule_tools(engine, web_client)))
+        tools.extend((*CLIENT_TOOLS, *create_rule_tools(engine, web_client)))
 
     return create_agent(
         model,

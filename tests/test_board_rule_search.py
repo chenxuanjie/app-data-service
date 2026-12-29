@@ -1110,7 +1110,7 @@ def test_question_scope_rollout():
     assert not rule_search.question_filters(object(), "splendor-duel", 1, "只按基础版", ["a"], {})
 
 
-def test_named_inquiry_pins_only_question_scope(db, tmp_path, monkeypatch):
+def test_agent_pins_player_selection_despite_named_inquiry(db, tmp_path, monkeypatch):
     monkeypatch.setattr(rule_search, "QUESTION_SCOPE_EDITIONS", {"first"})
     import asyncio
 
@@ -1147,16 +1147,30 @@ def test_named_inquiry_pins_only_question_scope(db, tmp_path, monkeypatch):
         }
         token = rule_agent.run_rules.set(turn)
         try:
-            found = await tools["search_game_rules"].ainvoke({"query": "setup", "intent": "ruling"})
-            assert found["data"]["groups"][0]["expansion_ids"] == ("a",)
-            assert turn["scope"]["intent"] == "inquiry"
-            assert turn["options"]["enabled_expansion_ids"] == ["b"]
+            for name in ("search_game_rules", "get_rule_toc"):
+                assert (
+                    not {
+                        "intent",
+                        "query_expansion_ids",
+                        "excluded_expansion_ids",
+                        "enabled_expansion_ids",
+                    }
+                    & tools[name].args.keys()
+                )
+            found = await tools["search_game_rules"].ainvoke({"query": "setup"})
+            assert found["data"]["groups"][0]["expansion_ids"] == ("b",)
             toc = await tools["get_rule_toc"].ainvoke({})
             assert toc["data"]["groups"] == found["data"]["groups"]
-            switch = await tools["get_rule_toc"].ainvoke(
-                {"intent": "inquiry", "query_expansion_ids": ["b"]}
+            turn.clear()
+            turn.update(
+                options={"edition_id": "first"},
+                question="What if I add Blue Moon?",
+                evidence_namespace="base",
             )
-            assert switch["code"] == "rule_scope_already_pinned"
+            base = await tools["search_game_rules"].ainvoke(
+                {"query": "setup", "intent": "inquiry", "query_expansion_ids": ["a"]}
+            )
+            assert not base["data"]["groups"][0]["expansion_ids"]
         finally:
             rule_agent.run_rules.reset(token)
 

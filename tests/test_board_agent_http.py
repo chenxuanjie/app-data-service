@@ -556,6 +556,8 @@ def test_rule_confirmation_emits_only_adopted_evidence_and_guarded_text(monkeypa
                 assert "edition_id" not in tool["parameters"]["properties"]
         assert sent[0]["model"] == "gpt-6.1-terra" and sent[0]["service_tier"] == "fast"
         assert sent[0]["reasoning"]["effort"] == "medium"
+        assert [t["name"] for t in sent[2]["tools"]] == ["finalize_rule_evidence"]
+        assert sent[2].get("tool_choice") in (None, "auto")
         assert not sent[-1].get("tools")
 
     asyncio.run(scenario())
