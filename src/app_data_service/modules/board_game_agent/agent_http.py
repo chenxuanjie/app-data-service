@@ -155,6 +155,8 @@ class RunOptions(BaseModel):
     model: str | None = None
     effort: Literal["none", "low", "medium", "high", "xhigh", "max"] | None = None
     tier: Literal["fast", "default"] | None = None
+    assistant_scope: Literal["global", "game"] = "game"
+    force_web_search: bool = False
     answer_mode: AnswerMode = "official_only"
     edition_id: str | None = Field(default=None, min_length=1, max_length=80)
     ruleset_id: str | None = Field(default=None, min_length=1, max_length=120)
@@ -295,6 +297,13 @@ def _validate(body):
         raise HTTPException(422, "invalid_agent_history")
     if body.options and (
         body.resume
+        or (
+            body.options.force_web_search
+            and (
+                body.options.assistant_scope != "global"
+                or body.options.answer_mode != "smart_supplement"
+            )
+        )
         or (
             not body.options.edition_id
             and (body.options.ruleset_id or body.options.enabled_expansion_ids)
@@ -608,6 +617,7 @@ class AgentService:
                     "evidence_namespace": token_hex(5),
                 }
                 if thread.options.get("edition_id")
+                or thread.options.get("assistant_scope") == "global"
                 else {}
             )
         elif thread.receipt is None:
@@ -722,7 +732,8 @@ class AgentService:
             if turn is not None:
                 # Never inherit an ephemeral final-answer stream binding across runs.
                 turn.pop("final_answer_binding", None)
-            delivery_mode = "buffered" if turn is not None else "stream"
+            scoped = bool(thread.options.get("edition_id"))
+            delivery_mode = "buffered" if scoped else "stream"
             rules_token = run_rules.set(turn)
             retries = asyncio.Queue()
             metrics_state = {
@@ -860,7 +871,7 @@ class AgentService:
                                     metrics_state["output_started"] = False
                                 origin = pop_origin(event) if pop_origin else (None, None, None)
                                 if isinstance(event, (RunFinishedEvent, RunErrorEvent)):
-                                    if turn is None:
+                                    if not scoped:
                                         tail = sanitizer.finish()
                                         if tail:
                                             if first_text_ms is None:
@@ -902,7 +913,7 @@ class AgentService:
                                 if first_event_ms is None:
                                     first_event_ms = round((monotonic() - started) * 1000)
                                 sent_start |= isinstance(event, RunStartedEvent)
-                                if turn is not None:
+                                if scoped:
                                     if event.type.value.startswith(
                                         ("REASONING_", "SUBAGENT_")
                                     ) or event.type in (
@@ -1062,7 +1073,7 @@ class AgentService:
                         committed_delta_text = "".join(text)
                         parity_mismatch = False
                         final_evidence_index: dict[str, int] | None = None
-                        if turn is not None and not paused_outcome:
+                        if scoped and not paused_outcome:
                             messages = state.checkpoint["channel_values"]["messages"]
                             last = messages[-1]
                             if (
@@ -1169,6 +1180,9 @@ class AgentService:
                                             "usedEvidenceIds", []
                                         ),
                                         "citations": thread.evidence,
+                                        "webSources": list(
+                                            (turn or {}).get("web_refs", {}).values()
+                                        ),
                                         **(
                                             {"passages": confirmed["passages"]}
                                             if (confirmed or {}).get("passages")
@@ -1339,6 +1353,26 @@ class AgentService:
             body_len = 0
             try:
                 yield encoder.encode(RunStartedEvent(thread_id=body.thread_id, run_id=body.run_id))
+                if result.get("webSources") and not result.get("finalizeCallId"):
+                    web_id = f"{message_id}-web"
+                    yield encoder.encode(
+                        ToolCallStartEvent(tool_call_id=web_id, tool_call_name="general_web_search")
+                    )
+                    yield encoder.encode(ToolCallEndEvent(tool_call_id=web_id))
+                    yield encoder.encode(
+                        ToolCallResultEvent(
+                            message_id=web_id,
+                            role="tool",
+                            tool_call_id=web_id,
+                            content=json.dumps(
+                                {
+                                    "status": "succeeded",
+                                    "code": "public_web",
+                                    "data": {"citations": result["webSources"]},
+                                }
+                            ),
+                        )
+                    )
                 if call_id := result.get("finalizeCallId"):
                     receipt = {
                         "replayMessageId": result["messageId"],

@@ -770,3 +770,89 @@ def test_agent_resolves_default_model_dynamically_and_rejects_empty_catalog(monk
             assert invalid.status_code == 422
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("edition", [None, "first"])
+def test_global_search_with_or_without_game(monkeypatch, edition):
+    from app_data_service.modules.board_game_agent import rule_agent
+
+    monkeypatch.setenv("APP_DATA_AI_WEB_SEARCH_ENABLED", "true")
+    queries = []
+
+    async def search(client, provider, prompt, model):
+        queries.append(prompt)
+        return "News", [("https://example.org/news", "Source")]
+
+    monkeypatch.setattr(rule_agent, "search_public_web", search)
+    requests = []
+
+    def provider(request):
+        requests.append(json.loads(request.content))
+        if len(requests) <= 3:
+            return model_stream(
+                {"query": "public news"},
+                tool="general_web_search",
+                call_id=f"search_{len(requests)}",
+            )
+        return model_stream(["News summary"])
+
+    async def scenario():
+        async with endpoint(monkeypatch, provider) as (client, service):
+            payload = body("globalsearch")
+            payload["options"].update(
+                assistant_scope="global",
+                answer_mode="smart_supplement",
+                force_web_search=True,
+                edition_id=edition,
+            )
+            stream = events(await client.post(PATH, json=payload))
+            assert stream[-1]["type"] == "RUN_FINISHED", stream
+            assert len(queries) == 3
+            assert all("fixture" not in q and "public news" in q for q in queries)
+            assert [t["name"] for t in requests[0]["tools"]] == ["general_web_search"]
+            names = {t["name"] for t in requests[1]["tools"]}
+            assert ("web_search_rules" in names) == bool(edition)
+            assert "general_web_search" in names
+            assert not any(t["name"] == "general_web_search" for t in requests[-1].get("tools", []))
+            assert "https://example.org/news" in str(stream)
+            result = next(iter(service.threads.values())).result
+            assert result["answerStatus"] is None and not result["citations"]
+            assert len(result["webSources"]) == 1 and result["text"] == "News summary"
+            recovered = (await client.get(PATH + "/thread")).json()
+            assert "https://example.org/news" in str(recovered)
+            assert len(queries) == 3
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "scope,mode,enabled",
+    [
+        ("game", "smart_supplement", True),
+        ("global", "library_all", True),
+        ("global", "official_only", True),
+        ("global", "smart_supplement", False),
+    ],
+)
+def test_general_web_scope(monkeypatch, scope, mode, enabled):
+    monkeypatch.setenv("APP_DATA_AI_WEB_SEARCH_ENABLED", str(enabled))
+    sent = []
+
+    def provider(request):
+        sent.append(json.loads(request.content))
+        return model_stream(["Fixture"])
+
+    async def scenario():
+        async with endpoint(monkeypatch, provider) as (client, _):
+            payload = body("scope")
+            payload["options"].update(assistant_scope=scope, answer_mode=mode, edition_id="first")
+            stream = events(await client.post(PATH, json=payload))
+            assert stream[-1]["type"] == "RUN_FINISHED", stream
+            names = {t["name"] for t in sent[0]["tools"]}
+            assert "general_web_search" not in names
+            if enabled:
+                payload["options"]["force_web_search"] = True
+                assert (await client.post(PATH, json=payload)).status_code == 422
+            assert ("web_search_rules" in names) == (enabled and mode == "smart_supplement")
+
+    asyncio.run(scenario())

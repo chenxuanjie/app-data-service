@@ -74,6 +74,8 @@ Web 浏览器仍需要自己的 `/api/` 转发及 SQLite Worker 静态资源/响
 
 ## 账号 Loomex Agent
 
+AG-UI 的 `options.assistant_scope` 默认值为 `game`，旧客户端沿用单游戏权限。通用助手传 `global`，可同时传 `edition_id`。当 `APP_DATA_AI_WEB_SEARCH_ENABLED` 开启且回答模式为 `smart_supplement` 时，通用助手可调用 `general_web_search` 搜索任意公开话题，每轮至多三次。`force_web_search=true` 用于本轮明确请求优先搜索，仅适用于通用助手的智能补充模式。网页来源保存在 `webSources`，不参与规则证据确认。绑定桌游时仍使用原有规则工具核实该游戏裁定。
+
 模型发现使用 `GET /v1/apps/board_game_agent/ai/agent/models`，生成使用同一路径下的 AG-UI Agent。旧 Loomex 转发路径已删除。列表由上游 `/models` 提供，返回模型 ID 和归属，生成按 Agent 的模型与工具策略执行。部署侧通过 `APP_DATA_BOARD_LOOMEX_API_KEY` 和可选的 `APP_DATA_BOARD_LOOMEX_BASE_URL` 管理上游。参见 [AG-UI 接口](board-agent-stage-3.md)。
 
 ## 公共实时通知（2026-10-27）
