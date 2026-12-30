@@ -19,8 +19,8 @@
 | POST `/sync/upload` | 登录，`dataset_id` 与类型化 mutations；记录 ID、字段和应用须匹配 |
 | GET `/community/comments/{game}` | 匿名可读，登录时附本人点赞状态；时间＋ID 游标分页 |
 | POST `/community/commands` | 登录，发布、编辑、删除和投票。编辑与删除需要作者身份 |
-| GET `/community/players` | 登录，按游戏 `game`、主楼 `root` 和昵称关键字 `q` 查询。返回本人的公开昵称和最多 50 位已开启发现的其他桌友，优先同楼、同游戏 |
-| POST `/community/players/me` | 登录，设置 `nickname`，最多 40 字符。空字符串退出目录 |
+| GET `/community/players` | 登录，按游戏 `game`、主楼 `root` 和昵称关键字 `q` 查询。返回本人的公开昵称和最多 50 位其他桌游个人空间用户，优先同楼、同游戏 |
+| POST `/community/players/me` | 旧版兼容，设置 `nickname`，最多 40 字符。空字符串实际退出目录 |
 | GET `/community/comments/{game}/locate/{comment_id}` | 登录，返回目标主楼、仍可见的父回复及目标回复，不依赖列表分页 |
 | POST `/community/notifications/read` | 登录，按 `ids` 幂等标记本人已读，每批 1 至 500 个 UUID |
 | GET `/community/statistics` | 公开汇总；登录时仅额外返回本人的选择，便于客户端避免重复计数 |
@@ -36,7 +36,9 @@
 
 ## 评论互动与个人同步
 
-迁移 `0032_comment_interactions` 新增可选桌友目录、评论提及和收件人通知。只有用户主动选择的昵称会出现在桌友目录中，开启后发布的新评论也使用该名称。关闭发现不会改写历史内容或阻止直接回复。
+迁移 `0035_board_player_directory` 以 `core.personal_spaces` 中的 `board_game_agent` 个人空间为准，回填并自动维护 `players`。新用户建空间后即可被其他登录桌友提及。桌游资料昵称优先，未设置或已删除时使用账号展示名，最后回退为「玩家」。名录合并空白，将半角 @ 替换成全角，最多保留 40 个 Unicode 码点。仅在提交后按新昵称搜索。原评论、提及和已发送的通知保留原名。
+
+旧版关闭发现会直接删行，迁移前无法区分主动关闭与从未设置，回填将包含两类用户。上线前须公告这项变化及账号展示名的使用范围。迁移后旧版仍可退出，改名或重新登录不会自动重新加入，旧版重新设置可恢复。注销桌游个人空间时移除名录记录。名录不加入个人同步流，部署顺序为数据库迁移、API、新版客户端。
 
 发布和编辑可以携带 `mentions` 数组，最多 5 项。每项包含 `author_id`、`nickname` 和 `start`。偏移量按去除首尾空白后正文的 Unicode 码点计算，从零开始指向 `@`。服务端校验文本、目录身份和范围，保留编辑前已存在的昵称快照。普通文本不会自动提及。
 

@@ -9,6 +9,7 @@ from sqlalchemy.exc import DBAPIError
 from test_board_game_business import BASE, auth, login
 from test_sessions import authenticated as authenticated_fixture
 
+from app_data_service.modules.board_game_agent.business import public_actor
 from app_data_service.modules.board_game_agent.community_media import cleanup_orphan_media
 from app_data_service.modules.board_game_agent.models import (
     comment_media,
@@ -595,9 +596,9 @@ def test_interactions_directory_location_and_inbox(media_env, db):
     directory = base + "/players"
 
     def players():
-        result = client.get(directory, headers=auth(alice))
+        result = client.get(directory, headers=auth(alice), params={"q": "雪"})
         assert result.status_code == 200, result.text
-        return result.json()["items"]
+        return [p for p in result.json()["items"] if p["author_id"] == public_actor(bob["user_id"])]
 
     def inbox(user):
         with user_transaction(db.runtime, user["user_id"], app_id="board_game_agent") as c:
@@ -614,7 +615,6 @@ def test_interactions_directory_location_and_inbox(media_env, db):
         )
 
     assert client.get(directory, headers=GUEST).status_code in (401, 403)
-    assert players() == []
     alias("雪")
     (player,) = players()
     assert set(player) == {"nickname", "author_id"}

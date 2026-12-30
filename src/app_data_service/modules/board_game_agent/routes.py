@@ -223,7 +223,7 @@ def build_router(runtime):
                 sa.text("""
               SELECT p.author_id,p.nickname FROM board_game_agent.players p
               LEFT JOIN (
-                SELECT user_id,bool_or(id=:root OR root_id=:root) AS in_thread
+                SELECT user_id,coalesce(bool_or(id=:root OR root_id=:root),false) AS in_thread
                 FROM board_game_agent.comments
                 WHERE game_slug=:game AND deleted_at IS NULL GROUP BY user_id
               ) participants USING(user_id)
