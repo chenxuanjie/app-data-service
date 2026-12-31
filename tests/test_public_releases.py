@@ -33,6 +33,7 @@ def service(db, tmp_path, monkeypatch):
         "APP_DATA_RELEASE_PUBLISH_KEY_HASHES",
         json.dumps(
             {
+                "maku": hashlib.sha256((KEY + "-maku").encode()).hexdigest(),
                 "board_game_agent": hashlib.sha256(KEY.encode()).hexdigest(),
             }
         ),
@@ -58,6 +59,7 @@ def service(db, tmp_path, monkeypatch):
         authority,
         "https://release.test/powersync/",
         application_settings={
+            "maku": {"public_file_roots": {"releases": str(tmp_path)}},
             "board_game_agent": {"public_file_roots": {"releases": str(tmp_path)}},
         },
     )
@@ -325,3 +327,33 @@ def test_forward_migration_normalizes_existing_target_without_rewriting_audit(se
             assert migrated["architecture"] == "any" and migrated["record"] == original_audit
         finally:
             tx.rollback()
+
+
+def test_maku_separate_publisher_and_universal_installer(service):
+    client, _ = service
+    base = "/v1/apps/maku/releases"
+    query = base + "/manifest?platform=android&architecture=arm64&channel=stable"
+    auth = {"X-Release-Publish-Key": KEY + "-maku"}
+    request = {"requestKey": "maku-first-release-key", "versionName": "0.1.0", "minimumBuild": 1}
+    assert client.get(query).status_code == 404
+    assert client.post(base + "/batches", headers=headers(), json=request).status_code == 403
+    assert client.post(BASE + "/batches", headers=auth, json=request).status_code == 403
+    batch = client.post(base + "/batches", headers=auth, json=request).json()
+    assert batch["buildNumber"] == 2
+    frozen = client.put(
+        base + f"/batches/{batch['batchId']}/source",
+        headers=auth,
+        json={"sourceRevision": "a" * 40},
+    )
+    assert frozen.status_code == 200
+    assert client.put(base + "/objects/" + DIGEST, headers=auth, content=DATA).status_code == 200
+    body = publication(2)
+    for item in [body, body["releaseRecord"]]:
+        item.update(appId="maku", versionName="0.1.0")
+        item["artifacts"][0]["architecture"] = "any"
+    body["batchId"] = batch["batchId"]
+    result = client.post(base + "/publish", headers=auth, json=body)
+    assert result.status_code == 200, result.text
+    assert client.get(query).json() == result.json()
+    assert client.get(base + f"/artifacts/{DIGEST}.apk").content == DATA
+    assert client.get(BASE + f"/artifacts/{DIGEST}.apk").status_code == 404
