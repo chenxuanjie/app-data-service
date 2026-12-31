@@ -329,7 +329,7 @@ def test_forward_migration_normalizes_existing_target_without_rewriting_audit(se
             tx.rollback()
 
 
-def test_maku_separate_publisher_and_universal_installer(service):
+def test_maku_separate_publisher_and_arm64_installer(service):
     client, _ = service
     base = "/v1/apps/maku/releases"
     query = base + "/manifest?platform=android&architecture=arm64&channel=stable"
@@ -350,10 +350,11 @@ def test_maku_separate_publisher_and_universal_installer(service):
     body = publication(2)
     for item in [body, body["releaseRecord"]]:
         item.update(appId="maku", versionName="0.1.0")
-        item["artifacts"][0]["architecture"] = "any"
+        item["artifacts"][0]["architecture"] = "arm64"
     body["batchId"] = batch["batchId"]
     result = client.post(base + "/publish", headers=auth, json=body)
     assert result.status_code == 200, result.text
     assert client.get(query).json() == result.json()
+    assert client.get(query.replace("arm64", "x64")).status_code == 404
     assert client.get(base + f"/artifacts/{DIGEST}.apk").content == DATA
     assert client.get(BASE + f"/artifacts/{DIGEST}.apk").status_code == 404
