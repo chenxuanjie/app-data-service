@@ -145,8 +145,18 @@ jobs:
             echo "GHCR push attempt $attempt failed; retrying..." >&2
             sleep 5
           done
-          test "$pushed" = true
-          push_digest=$(sed -n 's/.*digest: \(sha256:[0-9a-f]\{64\}\).*/\1/p' "$RUNNER_TEMP/api-docker-push.log" | tail -n 1)
+          if [[ "$pushed" = true ]]; then
+            push_digest=$(sed -n 's/.*digest: \(sha256:[0-9a-f]\{64\}\).*/\1/p' "$RUNNER_TEMP/api-docker-push.log" | tail -n 1)
+          else
+            # GHCR may reject a cached layer reference with "unknown blob".
+            # Stream the verified local image through a separate uploader.
+            command -v skopeo >/dev/null || sudo apt-get install -y skopeo
+            skopeo copy --retry-times 3 --authfile "${DOCKER_CONFIG:-$HOME/.docker}/config.json" \
+              --digestfile "$RUNNER_TEMP/api-push-digest" \
+              "docker-daemon:$BUILD_IMAGE" "docker://$CHANNEL_IMAGE"
+            push_digest=$(cat "$RUNNER_TEMP/api-push-digest")
+          fi
+          [[ "$push_digest" =~ ^sha256:[a-f0-9]{64}$ ]]
           channel_digest=""
           for attempt in 1 2 3; do
             channel_digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$CHANNEL_IMAGE" || true)
@@ -162,6 +172,10 @@ jobs:
             exit 1
           fi
           docker buildx imagetools inspect "$IMAGE@$channel_digest" >/dev/null
+          # Even when transport compression changes, the config digest must
+          # still identify the exact image that passed the smoke checks.
+          remote_id=$(docker buildx imagetools inspect --raw "$IMAGE@$channel_digest" | jq -er '.config.digest')
+          test "$remote_id" = "$(docker image inspect --format '{{.Id}}' "$BUILD_IMAGE")"
           printf 'digest=%s\n' "$channel_digest" >> "$GITHUB_OUTPUT"
           {
             printf 'Published API image: `%s@%s`\n' "$IMAGE" "$channel_digest"
