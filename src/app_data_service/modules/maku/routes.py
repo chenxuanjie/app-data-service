@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 from typing import Annotated
 
 import httpx
@@ -128,6 +129,18 @@ def build_router(runtime):
     settings = ProviderSettings.from_env()
     install_model_discovery(router, PREFIX + "/models", generation_options=GENERATION_OPTIONS)
     capacity = asyncio.Semaphore(4)
+    catalog_lock = asyncio.Lock()
+    catalog: frozenset[str] = frozenset()
+    expires = 0.0
+
+    async def available_models():
+        nonlocal catalog, expires
+        async with catalog_lock:
+            if time.monotonic() >= expires:
+                models = await fetch_models(settings)
+                catalog = frozenset(model["id"] for model in models)
+                expires = time.monotonic() + 60
+            return catalog
 
     @router.post(PREFIX + "/translate")
     async def translate(actor: Actor, payload: dict):
@@ -144,8 +157,7 @@ def build_router(runtime):
             raise HTTPException(503, "loomex_busy") from None
         try:
             async with asyncio.timeout(150):
-                models = await fetch_models(settings)
-                if not any(model["id"] == batch.model for model in models):
+                if batch.model not in await available_models():
                     raise HTTPException(422, "unknown_model")
                 data = await generate(settings, batch)
                 result = parse_result(data, ids)

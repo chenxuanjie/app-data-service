@@ -17,7 +17,10 @@ def test_translation(authenticated, monkeypatch):
         url, headers=headers(login(client, "xy_car_app")), json=batch
     ).status_code in (401, 403)
 
+    calls = []
+
     async def models(*args, **kwargs):
+        calls.append(1)
         return [{"id": "astra"}]
 
     async def generate(settings, parsed):
@@ -40,6 +43,7 @@ def test_translation(authenticated, monkeypatch):
     part = {"type": "output_text", "text": '{"lines":[{"id":2,"zh":"是"}]}'}
     response = client.post(url, headers=auth, json=batch)
     assert response.json() == json.loads(part["text"])
+    assert len(calls) == 1
     assert response.headers["cache-control"] == "no-store"
     part = {"type": "refusal"}
     assert client.post(url, headers=auth, json=batch).json() == {"refusal": True}
