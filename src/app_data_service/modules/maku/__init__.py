@@ -1,6 +1,8 @@
-"""Maku distributes installers without client accounts or server-side media."""
+"""Installer distribution and authenticated, stateless subtitle translation."""
 
 from app_data_service.applications import ApplicationDefinition
+
+from .routes import build_router
 
 definition = ApplicationDefinition(
     id="maku",
@@ -8,5 +10,6 @@ definition = ApplicationDefinition(
     schema="maku",
     personal_data=False,
     public_file_areas=("releases",),
-    capabilities={"public_releases": 1},
+    capabilities={"public_releases": 1, "subtitle_translation": 1},
+    router_factory=build_router,
 )
